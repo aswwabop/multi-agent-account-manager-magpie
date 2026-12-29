@@ -1,0 +1,9 @@
+{
+  "productName": "叠号-Magpie桥版",
+  "identifier": "com.ldjx.accountmanager",
+  "bundle": {
+    "active": true,
+    "targets": ["app"],
+    "externalBin": ["binaries/sing-box", "binaries/ffmpeg"]
+  }
+}
