@@ -1,3 +1,11 @@
+# 叠号 · Magpie 桥便携版（fork）
+
+> 本仓库是 [ldjx7/multi-agent-account-manager](https://github.com/ldjx7/multi-agent-account-manager)（叠号）的 fork，新增 **Magpie 桥便携版**：把叠号里的 Muse 账号做成号池，接入 [magpie](https://usemagpie.ai) 作为其他 agent 的视频生成模型。桥改动说明见 [docs/magpie-bridge-patch.md](docs/magpie-bridge-patch.md)，上游原版功能与文档见下方原文。
+>
+> **下载桥包**：[Release v0.1.0](https://github.com/aswwabop/multi-agent-account-manager-magpie/releases/tag/v0.1.0)（Windows / macOS）。配合 magpie 插件 [Magpie × 叠号 · Muse 视频号池](https://github.com/aswwabop/magpie-muse-video-pool) 使用：magpie 装插件 → 选叠号目录安装桥 → 关原版运行桥版 → 开桥勾账号 → magpie 选账号。桥版与原版共用数据、不用重登，不要同时开；卸载删 `magpie-bridge` 文件夹即可。
+
+---
+
 # 叠号（Multi-Agent Account Manager）
 
 **简体中文** | [English](README.en.md)
