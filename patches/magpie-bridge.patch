@@ -1,0 +1,2988 @@
+diff --git a/.github/workflows/magpie-portable.yml b/.github/workflows/magpie-portable.yml
+new file mode 100644
+index 0000000..92e875f
+--- /dev/null
++++ b/.github/workflows/magpie-portable.yml
+@@ -0,0 +1,51 @@
++name: Build Magpie portable (Windows)
++
++# Portable bridge edition: same identifier as the original (shared app data,
++# no re-login), own folder/exe name, original install untouched.
++# Single-instance: original and portable cannot run at the same time.
++on:
++  workflow_dispatch:
++
++permissions:
++  contents: read
++
++jobs:
++  windows-portable:
++    runs-on: windows-2025
++    timeout-minutes: 70
++    steps:
++      - uses: actions/checkout@v7
++        with:
++          persist-credentials: false
++      - uses: actions/setup-node@v6
++        with:
++          node-version: 22
++          cache: npm
++      - uses: dtolnay/rust-toolchain@stable
++        with:
++          targets: x86_64-pc-windows-msvc
++      - uses: Swatinem/rust-cache@v2
++        with:
++          workspaces: ./src-tauri -> target
++      - run: npm ci
++      - name: Fetch sidecars (sing-box + ffmpeg)
++        run: |
++          node scripts/fetch-sing-box.mjs --targets x86_64-pc-windows-msvc
++          node scripts/fetch-ffmpeg.mjs --targets x86_64-pc-windows-msvc
++      - name: Build portable exe (no installer bundle)
++        run: npm run tauri -- build --target x86_64-pc-windows-msvc --no-bundle --config src-tauri/tauri.magpie-portable.conf.json --ci
++      - name: Pack portable folder
++        shell: pwsh
++        run: |
++          $rel = "src-tauri/target/x86_64-pc-windows-msvc/release"
++          New-Item -ItemType Directory magpie-bridge-payload | Out-Null
++          Copy-Item "$rel/叠号-Magpie桥版.exe" "magpie-bridge-payload/叠号-Magpie桥版.exe"
++          foreach ($sidecar in @("sing-box.exe", "ffmpeg.exe")) {
++            if (Test-Path "$rel/$sidecar") { Copy-Item "$rel/$sidecar" "magpie-bridge-payload/$sidecar" }
++          }
++          Compress-Archive -Path "magpie-bridge-payload/*" -DestinationPath "magpie-bridge-payload.zip" -Force
++      - uses: actions/upload-artifact@v7
++        with:
++          name: magpie-bridge-payload-windows
++          path: magpie-bridge-payload.zip
++          if-no-files-found: error
+diff --git a/.github/workflows/release.yml b/.github/workflows/release.yml
+index 99eed08..b4d621d 100644
+--- a/.github/workflows/release.yml
++++ b/.github/workflows/release.yml
+@@ -98,6 +98,8 @@ jobs:
+       - run: npm ci
+       - name: Fetch sing-box sidecar binaries
+         run: node scripts/fetch-sing-box.mjs --targets ${{ matrix.targets }}
++      - name: Fetch ffmpeg sidecar binaries
++        run: node scripts/fetch-ffmpeg.mjs --targets ${{ matrix.targets }}
+       - run: npm run tauri -- build ${{ matrix.build }} --config src-tauri/tauri.desktop.conf.json --ci
+       - name: Pack macOS DMG and update archive
+         if: matrix.name == 'macOS'
+diff --git a/docs/magpie-bridge-patch.md b/docs/magpie-bridge-patch.md
+new file mode 100644
+index 0000000..1c4c4ae
+--- /dev/null
++++ b/docs/magpie-bridge-patch.md
+@@ -0,0 +1,25 @@
++# Magpie 桥补丁重放说明（上游叠号更新时）
++
++桥是独立模块，对上游侵入只有小挂钩。上游发新版时：
++
++1. 拉新源码到新目录（不要动主人电脑上的原版安装）。
++2. 在新源码根目录执行 `git apply patches/magpie-bridge.patch`
++   （补丁由 `scripts/export-magpie-patch.sh` 从当前工作树导出，含新文件）。
++   若有冲突，优先保留上游改动，只把下面挂钩重新接上：
++   - `src-tauri/src/magpie_bridge.rs`、`src-tauri/src/session_manager/magpie.rs`（整文件拷入）
++   - `lib.rs`：模块注册 + `get_magpie_bridge_status` / `update_magpie_bridge` / `set_account_magpie_pool` 命令注册
++   - `session_manager/mod.rs`：`mod magpie`、运行时字段与启动同步
++   - `storage.rs`：`MagpieBridgeConfig` / `MagpieBridgeStatus`、账号镜像字段（serde default）、`magpie-muse` topic 截断豁免
++   - `src/main.ts` / `src/types.ts`：设置页 Magpie 区
++   - `tauri.desktop.conf.json` / `tauri.magpie-portable.conf.json`：ffmpeg sidecar、便携版产品名（identifier 不变）
++   - `scripts/fetch-ffmpeg.mjs`、`scripts/build-magpie-portable.ps1`、`.github/workflows/magpie-portable.yml`
++3. `cargo check`（src-tauri）+ `npm run build` 过一遍。
++4. Windows 上跑 `scripts/build-magpie-portable.ps1` 重新打包便携版 zip，
++   或在 GitHub 手动触发 `Build Magpie portable (Windows)` workflow 拿 artifact。
++5. 主人只需解压新便携版覆盖旧便携文件夹（原版安装始终不动）；
++   号池勾选/桥配置在 app data 的 `magpie-bridge-config.json`，不会丢。
++
++兼容契约：health 回 `apiVersion:1` + `capabilities`，字段只增不删；
++配对文件 `magpie-bridge.json` 带 `schema:1`。插件与桥各自更新都不应断。
++若上游大改数据格式，先更新便携版再打开，避免旧便携版写坏新格式
++（设置页显示桥版本与叠号版本供核对）。
+diff --git a/scripts/build-magpie-portable.ps1 b/scripts/build-magpie-portable.ps1
+new file mode 100644
+index 0000000..fdd34b1
+--- /dev/null
++++ b/scripts/build-magpie-portable.ps1
+@@ -0,0 +1,24 @@
++# Build the portable Magpie-bridge edition on Windows.
++# Same identifier (com.ldjx.accountmanager) => shares the original app data
++# (accounts/groups/topics, no re-login), but program files live in their own
++# folder with their own exe name; the original install is never touched.
++# NOTE: single-instance means the original and the portable build cannot run
++# at the same time - close one before opening the other.
++$ErrorActionPreference = "Stop"
++Set-Location (Join-Path $PSScriptRoot "..")
++
++npm ci
++node scripts/fetch-sing-box.mjs --targets x86_64-pc-windows-msvc
++node scripts/fetch-ffmpeg.mjs --targets x86_64-pc-windows-msvc
++npm run tauri -- build --target x86_64-pc-windows-msvc --no-bundle --config src-tauri/tauri.magpie-portable.conf.json --ci
++
++$rel = "src-tauri/target/x86_64-pc-windows-msvc/release"
++$out = "magpie-bridge-payload"
++if (Test-Path $out) { Remove-Item $out -Recurse -Force }
++New-Item -ItemType Directory $out | Out-Null
++Copy-Item "$rel/叠号-Magpie桥版.exe" "$out/叠号-Magpie桥版.exe"
++foreach ($sidecar in @("sing-box.exe", "ffmpeg.exe")) {
++  if (Test-Path "$rel/$sidecar") { Copy-Item "$rel/$sidecar" "$out/$sidecar" }
++}
++Compress-Archive -Path "$out/*" -DestinationPath "magpie-bridge-payload.zip" -Force
++Write-Host "Done: 叠号-Magpie桥版-便携版.zip (unzip anywhere, close original 叠号 first, then run 叠号-Magpie桥版.exe)"
+diff --git a/scripts/export-magpie-patch.sh b/scripts/export-magpie-patch.sh
+new file mode 100644
+index 0000000..23d351d
+--- /dev/null
++++ b/scripts/export-magpie-patch.sh
+@@ -0,0 +1,19 @@
++#!/usr/bin/env bash
++# Export the Magpie bridge changes as a replayable patch for future upstream
++# 叠号 releases. Run from repo root; writes patches/magpie-bridge.patch.
++set -euo pipefail
++cd "$(dirname "$0")/.."
++mkdir -p patches
++# intent-to-add so new files appear in the diff
++git add -N \
++  src-tauri/src/magpie_bridge.rs \
++  src-tauri/src/session_manager/magpie.rs \
++  src-tauri/tauri.magpie-portable.conf.json \
++  scripts/fetch-ffmpeg.mjs \
++  scripts/build-magpie-portable.ps1 \
++  scripts/export-magpie-patch.sh \
++  docs/magpie-bridge-patch.md \
++  .github/workflows/magpie-portable.yml
++git diff -- . ':(exclude)patches/magpie-bridge.patch' > patches/magpie-bridge.patch
++echo "wrote patches/magpie-bridge.patch ($(wc -c < patches/magpie-bridge.patch) bytes)"
++echo "replay on fresh upstream: git apply patches/magpie-bridge.patch"
+diff --git a/scripts/fetch-ffmpeg.mjs b/scripts/fetch-ffmpeg.mjs
+new file mode 100644
+index 0000000..24227d9
+--- /dev/null
++++ b/scripts/fetch-ffmpeg.mjs
+@@ -0,0 +1,107 @@
++// Fetch a static ffmpeg sidecar into src-tauri/binaries/ (same pattern as
++// fetch-sing-box.mjs) so the installer / portable build ships ffmpeg and the
++// user never installs anything. Windows: gyan.dev essentials build.
++// macOS: osxexperts static builds. Usage: node scripts/fetch-ffmpeg.mjs [--targets a,b]
++import { chmodSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, writeFileSync, copyFileSync } from "node:fs";
++import { execFileSync } from "node:child_process";
++import { join, resolve } from "node:path";
++
++const TARGET_ASSETS = {
++  "x86_64-pc-windows-msvc": {
++    url: "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
++    binName: "ffmpeg.exe",
++    outName: "ffmpeg-x86_64-pc-windows-msvc.exe",
++  },
++  "aarch64-apple-darwin": {
++    url: "https://www.osxexperts.net/ffmpeg711arm.zip",
++    binName: "ffmpeg",
++    outName: "ffmpeg-aarch64-apple-darwin",
++  },
++  "x86_64-apple-darwin": {
++    url: "https://www.osxexperts.net/ffmpeg71intel.zip",
++    binName: "ffmpeg",
++    outName: "ffmpeg-x86_64-apple-darwin",
++  },
++};
++
++function defaultHostTargets() {
++  if (process.platform === "darwin") {
++    return process.arch === "arm64" ? ["aarch64-apple-darwin"] : ["x86_64-apple-darwin"];
++  }
++  if (process.platform === "win32") return ["x86_64-pc-windows-msvc"];
++  return [];
++}
++
++function findFile(dir, name) {
++  for (const entry of readdirSync(dir, { withFileTypes: true })) {
++    const full = join(dir, entry.name);
++    if (entry.isDirectory()) {
++      const hit = findFile(full, name);
++      if (hit) return hit;
++    } else if (entry.name === name) return full;
++  }
++  return null;
++}
++
++async function fetchForTarget(target, binDir) {
++  const spec = TARGET_ASSETS[target];
++  if (!spec) throw new Error(`Unsupported ffmpeg target triple: ${target}`);
++  const destPath = join(binDir, spec.outName);
++  if (existsSync(destPath) && statSync(destPath).size > 1024 * 1024) {
++    console.log(`[ffmpeg] already present: ${destPath}`);
++    return;
++  }
++  console.log(`[ffmpeg] downloading ${spec.url}`);
++  const resp = await fetch(spec.url, { redirect: "follow" });
++  if (!resp.ok) throw new Error(`Failed to download ${spec.url}: HTTP ${resp.status}`);
++  const bytes = Buffer.from(await resp.arrayBuffer());
++  const tmpDir = join(binDir, `.tmp-ffmpeg-${target}`);
++  rmSync(tmpDir, { recursive: true, force: true });
++  mkdirSync(tmpDir, { recursive: true });
++  const archivePath = join(tmpDir, "ffmpeg.zip");
++  writeFileSync(archivePath, bytes);
++  try {
++    if (process.platform === "win32") {
++      execFileSync("powershell", ["-NoProfile", "-Command",
++        `Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory('${archivePath.replaceAll("'", "''")}', '${tmpDir.replaceAll("'", "''")}')`],
++        { stdio: "inherit" });
++    } else {
++      execFileSync("unzip", ["-oq", archivePath, "-d", tmpDir], { stdio: "inherit" });
++    }
++    const extracted = findFile(tmpDir, spec.binName);
++    if (!extracted) throw new Error(`Expected ${spec.binName} not found in archive`);
++    const staging = `${destPath}.tmp-${process.pid}`;
++    copyFileSync(extracted, staging);
++    if (process.platform !== "win32") chmodSync(staging, 0o755);
++    renameSync(staging, destPath);
++    console.log(`[ffmpeg] ready: ${destPath}`);
++  } finally {
++    rmSync(tmpDir, { recursive: true, force: true });
++  }
++}
++
++async function main() {
++  const idx = process.argv.indexOf("--targets");
++  const targets = idx >= 0 && process.argv[idx + 1]
++    ? process.argv[idx + 1].split(",").map((s) => s.trim()).filter(Boolean)
++    : defaultHostTargets();
++  if (targets.length === 0) { console.log("[ffmpeg] no targets for this host, skipping"); return; }
++  const binDir = resolve("src-tauri/binaries");
++  mkdirSync(binDir, { recursive: true });
++  for (const target of targets) await fetchForTarget(target, binDir);
++  // Universal macOS sidecar, mirroring fetch-sing-box.mjs.
++  if (process.platform === "darwin") {
++    const arm = join(binDir, "ffmpeg-aarch64-apple-darwin");
++    const x64 = join(binDir, "ffmpeg-x86_64-apple-darwin");
++    if (existsSync(arm) && existsSync(x64)) {
++      const universal = join(binDir, "ffmpeg-universal-apple-darwin");
++      const tmp = `${universal}.tmp-${process.pid}`;
++      execFileSync("lipo", ["-create", "-output", tmp, arm, x64], { stdio: "inherit" });
++      chmodSync(tmp, 0o755);
++      renameSync(tmp, universal);
++      console.log(`[ffmpeg] ready: ${universal}`);
++    }
++  }
++}
++
++main().catch((err) => { console.error(err); process.exit(1); });
+diff --git a/src-tauri/Cargo.lock b/src-tauri/Cargo.lock
+index f55992a..c95a862 100644
+--- a/src-tauri/Cargo.lock
++++ b/src-tauri/Cargo.lock
+@@ -5897,6 +5897,7 @@ dependencies = [
+  "libc",
+  "mio",
+  "pin-project-lite",
++ "signal-hook-registry",
+  "socket2",
+  "tokio-macros",
+  "windows-sys 0.61.2",
+diff --git a/src-tauri/Cargo.toml b/src-tauri/Cargo.toml
+index 12c1661..a4c4f63 100644
+--- a/src-tauri/Cargo.toml
++++ b/src-tauri/Cargo.toml
+@@ -19,7 +19,7 @@ serde = { version = "1", features = ["derive"] }
+ serde_json = "1"
+ rusqlite = { version = "0.32.1", features = ["bundled"] }
+ serde_yaml = "0.9"
+-tokio = { version = "1", features = ["sync", "rt", "macros", "time", "net", "io-util"] }
++tokio = { version = "1", features = ["sync", "rt", "macros", "time", "net", "io-util", "process"] }
+ url = "2"
+ uuid = { version = "1", features = ["v4"] }
+ sha2 = "0.10"
+diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
+index fd6d885..87e8745 100644
+--- a/src-tauri/src/lib.rs
++++ b/src-tauri/src/lib.rs
+@@ -7,6 +7,8 @@ mod group_transport;
+ #[cfg(desktop)]
+ mod im_channel;
+ #[cfg(desktop)]
++mod magpie_bridge;
++#[cfg(desktop)]
+ mod mcp_bridge;
+ mod note_agent;
+ mod platform;
+@@ -35,7 +37,8 @@ use site_adapters::SiteAdaptersSnapshot;
+ use storage::{
+   AccountKey, BrowserBridgeStatus, ComputerUseSettings, ExternalAgentKind,
+   GroupMemberRole, GroupSharedSkill, GroupWorkflowMode, ImChannelConfig, ImChannelRuntimeStatus,
+-  ImWechatQrPollResult, ImWechatQrStartResult, LocalMcpStatus, McpServerConfig, McpToolTestResult,
++  ImWechatQrPollResult, ImWechatQrStartResult, LocalMcpStatus, MagpieBridgeStatus,
++  McpServerConfig, McpToolTestResult,
+   SubscriptionNode,
+ };
+ use sync_bundle::{
+@@ -1627,6 +1630,79 @@ async fn update_local_mcp_server(
+   }
+ }
+ 
++#[tauri::command]
++async fn get_magpie_bridge_status(
++  mgr: State<'_, Arc<SessionManager>>,
++  webview: tauri::Webview,
++) -> Result<MagpieBridgeStatus, String> {
++  if webview.label() != "manager" {
++    return Err("仅账号管理页可以查看 Magpie 桥状态".to_string());
++  }
++  #[cfg(desktop)]
++  {
++    Ok(mgr.get_magpie_bridge_status())
++  }
++  #[cfg(not(desktop))]
++  {
++    let _ = mgr;
++    Ok(MagpieBridgeStatus {
++      supported: false,
++      enabled: false,
++      running: false,
++      port: storage::default_magpie_bridge_port(),
++      token: String::new(),
++      endpoint: String::new(),
++      pool_accounts: 0,
++      bridge_version: env!("CARGO_PKG_VERSION").to_string(),
++      app_version: env!("CARGO_PKG_VERSION").to_string(),
++      last_error: None,
++    })
++  }
++}
++
++#[tauri::command]
++async fn update_magpie_bridge(
++  app: AppHandle,
++  mgr: State<'_, Arc<SessionManager>>,
++  webview: tauri::Webview,
++  enabled: bool,
++  port: u16,
++  regenerate_token: Option<bool>,
++) -> Result<MagpieBridgeStatus, String> {
++  if webview.label() != "manager" {
++    return Err("仅账号管理页可以配置 Magpie 桥".to_string());
++  }
++  #[cfg(desktop)]
++  {
++    let (_snap, status) = mgr
++      .update_magpie_bridge(&app, enabled, port, regenerate_token.unwrap_or(false))
++      .await?;
++    Ok(status)
++  }
++  #[cfg(not(desktop))]
++  {
++    let _ = (app, mgr, enabled, port, regenerate_token);
++    Err("Magpie 桥仅支持桌面端".to_string())
++  }
++}
++
++#[tauri::command]
++async fn set_account_magpie_pool(
++  app: AppHandle,
++  mgr: State<'_, Arc<SessionManager>>,
++  webview: tauri::Webview,
++  uuid: String,
++  joined: bool,
++  max_video_seconds: Option<u32>,
++) -> Result<ManagerSnapshot, String> {
++  if webview.label() != "manager" {
++    return Err("仅账号管理页可以配置 Magpie 号池".to_string());
++  }
++  mgr
++    .set_account_magpie_pool(&app, &uuid, joined, max_video_seconds)
++    .await
++}
++
+ #[tauri::command]
+ async fn upsert_mcp_server(
+   app: AppHandle,
+@@ -3224,6 +3300,9 @@ pub fn run() {
+       resolve_desktop_approval,
+       get_local_mcp_status,
+       update_local_mcp_server,
++      get_magpie_bridge_status,
++      update_magpie_bridge,
++      set_account_magpie_pool,
+       upsert_mcp_server,
+       delete_mcp_server,
+       test_mcp_server,
+diff --git a/src-tauri/src/magpie_bridge.rs b/src-tauri/src/magpie_bridge.rs
+new file mode 100644
+index 0000000..77a9654
+--- /dev/null
++++ b/src-tauri/src/magpie_bridge.rs
+@@ -0,0 +1,1373 @@
++//! Magpie 桥：把本机叠号里用户勾选加入的 Muse 账号做成号池，
++//! 以 OpenAI 视频接口（/v1/videos）暴露给 magpie 插件。
++//!
++//! 安全边界：只绑 127.0.0.1；除 GET /magpie/health 外全部 Bearer token
++//! 常量时间比较；health 只回 alias/分组名/额度百分比，不回 cookie、邮箱、
++//! uuid。不做账号注册、不导出 cookie、不对外提供服务。
++
++use crate::browser_bridge::{constant_time_eq, generate_bridge_token};
++use crate::session_manager::{MagpiePoolAccount, MagpiePoolGroup, SessionManager};
++use crate::storage::{
++  default_magpie_bridge_port, now_ms, MagpieBridgeConfig, MagpieBridgeStatus,
++};
++use serde_json::{json, Value};
++use std::collections::{HashMap, HashSet};
++use std::path::PathBuf;
++use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
++use std::sync::{Arc, Mutex as StdMutex};
++use std::time::Duration;
++use tauri::AppHandle;
++use tokio::io::{AsyncReadExt, AsyncWriteExt};
++use tokio::net::{TcpListener, TcpStream};
++use tokio::sync::oneshot;
++
++const TASK_TIMEOUT: Duration = Duration::from_secs(15 * 60);
++const MAX_RETRIES: usize = 2;
++const QUOTA_COOLDOWN_MS: u64 = 6 * 60 * 60 * 1000;
++const FAIL_COOLDOWN_MS: u64 = 5 * 60 * 1000;
++
++#[derive(Debug, Clone)]
++struct BridgeTask {
++  id: String,
++  status: String, // queued | running | completed | failed
++  account_alias: Option<String>,
++  account_uuid: Option<String>,
++  prompt: String,
++  seconds: Option<f64>,
++  size: Option<String>,
++  segment: Option<Value>,
++  media_local_path: Option<String>,
++  media_url: Option<String>,
++  mime_type: Option<String>,
++  text: Option<String>,
++  error: Option<String>,
++  created_at_ms: u64,
++}
++
++impl BridgeTask {
++  fn to_json(&self, port: u16) -> Value {
++    json!({
++      "id": self.id,
++      "object": "video",
++      "status": self.status,
++      "account_alias": self.account_alias,
++      "prompt": self.prompt,
++      "seconds": self.seconds,
++      "size": self.size,
++      "segment": self.segment,
++      "url": if self.status == "completed" {
++        Some(format!("http://127.0.0.1:{port}/v1/videos/{}/content", self.id))
++      } else {
++        None
++      },
++      "media_url": self.media_url,
++      "text": self.text,
++      "error": self.error,
++      "created_at_ms": self.created_at_ms,
++    })
++  }
++}
++
++#[derive(Default)]
++struct BridgeState {
++  tasks: StdMutex<HashMap<String, BridgeTask>>,
++  busy: StdMutex<HashSet<String>>,
++  cooldown_until_ms: StdMutex<HashMap<String, u64>>,
++  last_used_ms: StdMutex<HashMap<String, u64>>,
++  /// idempotency-key -> task id，防插件超时重试重复提交同一段。
++  idempotency: StdMutex<HashMap<String, String>>,
++  /// 全局同时运行任务数（每账号并发1之外再加全局上限）。
++  running: StdMutex<usize>,
++}
++
++impl BridgeState {
++  fn queue_len(&self) -> usize {
++    self
++      .tasks
++      .lock()
++      .map(|t| {
++        t.values()
++          .filter(|task| task.status == "queued" || task.status == "running")
++          .count()
++      })
++      .unwrap_or(0)
++  }
++}
++
++pub struct MagpieBridgeRuntime {
++  config: StdMutex<MagpieBridgeConfig>,
++  running: AtomicBool,
++  last_error: StdMutex<Option<String>>,
++  server_stop: StdMutex<Option<oneshot::Sender<()>>>,
++  server_handle: tokio::sync::Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
++  lifecycle_lock: tokio::sync::Mutex<()>,
++  state: Arc<BridgeState>,
++  pool_count: Arc<AtomicUsize>,
++}
++
++impl MagpieBridgeRuntime {
++  pub fn new(mut initial_cfg: MagpieBridgeConfig) -> Arc<Self> {
++    if initial_cfg.port < 1024 {
++      initial_cfg.port = default_magpie_bridge_port();
++    }
++    if initial_cfg.token.trim().is_empty() {
++      initial_cfg.token = generate_bridge_token();
++    }
++    Arc::new(Self {
++      config: StdMutex::new(initial_cfg),
++      running: AtomicBool::new(false),
++      last_error: StdMutex::new(None),
++      server_stop: StdMutex::new(None),
++      server_handle: tokio::sync::Mutex::new(None),
++      lifecycle_lock: tokio::sync::Mutex::new(()),
++      state: Arc::new(BridgeState::default()),
++      pool_count: Arc::new(AtomicUsize::new(0)),
++    })
++  }
++
++  pub fn status(&self) -> MagpieBridgeStatus {
++    let cfg = self.config.lock().map(|g| g.clone()).unwrap_or_default();
++    let port = if cfg.port >= 1024 {
++      cfg.port
++    } else {
++      default_magpie_bridge_port()
++    };
++    MagpieBridgeStatus {
++      supported: true,
++      enabled: cfg.enabled,
++      running: self.running.load(Ordering::SeqCst),
++      port,
++      token: cfg.token.clone(),
++      endpoint: format!("http://127.0.0.1:{port}/v1"),
++      pool_accounts: self.pool_count.load(Ordering::SeqCst),
++      bridge_version: env!("CARGO_PKG_VERSION").to_string(),
++      app_version: env!("CARGO_PKG_VERSION").to_string(),
++      last_error: self.last_error.lock().ok().and_then(|g| g.clone()),
++    }
++  }
++
++  fn stop(&self) {
++    if let Ok(mut guard) = self.server_stop.lock() {
++      if let Some(tx) = guard.take() {
++        let _ = tx.send(());
++      }
++    }
++    self.running.store(false, Ordering::SeqCst);
++  }
++
++  pub async fn sync_with_config(
++    self: &Arc<Self>,
++    mgr: Arc<SessionManager>,
++    app: AppHandle,
++    mut next_cfg: MagpieBridgeConfig,
++  ) {
++    let _guard = self.lifecycle_lock.lock().await;
++    self.stop();
++    if let Some(prev) = self.server_handle.lock().await.take() {
++      let _ = tokio::time::timeout(Duration::from_millis(600), prev).await;
++    }
++    if next_cfg.port < 1024 {
++      next_cfg.port = default_magpie_bridge_port();
++    }
++    if next_cfg.token.trim().is_empty() {
++      next_cfg.token = generate_bridge_token();
++    }
++    if let Ok(mut g) = self.config.lock() {
++      *g = next_cfg.clone();
++    }
++    if let Ok(mut g) = self.last_error.lock() {
++      *g = None;
++    }
++    let (accounts, _) = mgr.magpie_pool_snapshot().await;
++    self.pool_count.store(accounts.len(), Ordering::SeqCst);
++    // 零复制配对：开启写 magpie-bridge.json 供插件自动读，关闭删除。
++    crate::session_manager::write_magpie_pairing(
++      &mgr.magpie_app_data_dir().await, &next_cfg);
++    if !next_cfg.enabled {
++      return;
++    }
++    // 桥开启时给每个已加入账号补建 magpie-muse 旁聊。
++    mgr.ensure_magpie_topics_for_pool(&app).await;
++
++    let bind_addr = format!("127.0.0.1:{}", next_cfg.port);
++    let listener = match TcpListener::bind(&bind_addr).await {
++      Ok(l) => l,
++      Err(err) => {
++        if let Ok(mut g) = self.last_error.lock() {
++          *g = Some(format!("绑定 Magpie 桥端口 {bind_addr} 失败: {err}"));
++        }
++        return;
++      }
++    };
++    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
++    if let Ok(mut guard) = self.server_stop.lock() {
++      *guard = Some(stop_tx);
++    }
++    self.running.store(true, Ordering::SeqCst);
++    let rt = Arc::clone(self);
++    let expected_token = next_cfg.token.clone();
++    let port = next_cfg.port;
++    let handle = tauri::async_runtime::spawn(async move {
++      loop {
++        tokio::select! {
++          _ = &mut stop_rx => break,
++          accepted = listener.accept() => {
++            match accepted {
++              Ok((stream, _)) => {
++                let ctx = ConnCtx {
++                  mgr: Arc::clone(&mgr),
++                  app: app.clone(),
++                  state: Arc::clone(&rt.state),
++                  pool_count: Arc::clone(&rt.pool_count),
++                  token: expected_token.clone(),
++                  port,
++                };
++                tauri::async_runtime::spawn(async move {
++                  let _ = handle_connection(stream, ctx).await;
++                });
++              }
++              Err(err) => {
++                if let Ok(mut g) = rt.last_error.lock() {
++                  *g = Some(format!("Magpie 桥接收连接失败: {err}"));
++                }
++                break;
++              }
++            }
++          }
++        }
++      }
++      rt.running.store(false, Ordering::SeqCst);
++    });
++    *self.server_handle.lock().await = Some(handle);
++  }
++
++}
++
++#[derive(Clone)]
++struct ConnCtx {
++  mgr: Arc<SessionManager>,
++  app: AppHandle,
++  state: Arc<BridgeState>,
++  pool_count: Arc<AtomicUsize>,
++  token: String,
++  port: u16,
++}
++
++// ---------- 纯逻辑（可测） ----------
++
++/// 选号范围 = 已加入 ∩（所选账号 ∪ 所选分组展开）；pinned 单账号优先。
++/// 选了不存在的账号/分组返回 Err 并报名字。
++pub fn resolve_selection(
++  accounts: &[MagpiePoolAccount],
++  groups: &[MagpiePoolGroup],
++  selected_accounts: &[String],
++  selected_groups: &[String],
++  pinned_account: Option<&str>,
++) -> Result<Vec<String>, String> {
++  let by_alias: HashMap<&str, &MagpiePoolAccount> =
++    accounts.iter().map(|a| (a.alias.as_str(), a)).collect();
++  let mut unknown: Vec<String> = Vec::new();
++  let mut scope: Vec<String> = Vec::new();
++  let mut push = |uuid: &str, scope: &mut Vec<String>| {
++    if !scope.iter().any(|u| u == uuid) {
++      scope.push(uuid.to_string());
++    }
++  };
++  if let Some(pinned) = pinned_account.map(str::trim).filter(|s| !s.is_empty()) {
++    // 单任务指定账号是真固定：范围只有它，不与所选账号/分组合并。
++    return match by_alias.get(pinned) {
++      Some(acc) => Ok(vec![acc.uuid.clone()]),
++      None => Err(format!(
++        "所选账号/分组不在 Magpie 号池中: {pinned}（请在叠号设置里勾选加入，或修正名称）"
++      )),
++    };
++  }
++  for name in selected_accounts {
++    match by_alias.get(name.as_str()) {
++      Some(acc) => push(&acc.uuid.clone(), &mut scope),
++      None => unknown.push(name.clone()),
++    }
++  }
++  for name in selected_groups {
++    match groups.iter().find(|g| &g.name == name) {
++      Some(group) => {
++        for uuid in &group.member_uuids {
++          push(uuid, &mut scope);
++        }
++      }
++      None => unknown.push(format!("@{name}")),
++    }
++  }
++  if !unknown.is_empty() {
++    return Err(format!(
++      "所选账号/分组不在 Magpie 号池中: {}（请在叠号设置里勾选加入，或修正名称）",
++      unknown.join(", ")
++    ));
++  }
++  if scope.is_empty() {
++    scope = accounts.iter().map(|a| a.uuid.clone()).collect();
++  }
++  Ok(scope)
++}
++
++/// 在范围内挑一个空闲、未冷却、已登录的账号：quota_percent 低优先，
++/// 其次最近最少用。busy/cooldown/last_used 以 uuid 为键。
++pub fn pick_account<'a>(
++  accounts: &'a [MagpiePoolAccount],
++  scope: &[String],
++  busy: &HashSet<String>,
++  cooldown_until_ms: &HashMap<String, u64>,
++  last_used_ms: &HashMap<String, u64>,
++  now: u64,
++) -> Option<&'a MagpiePoolAccount> {
++  accounts
++    .iter()
++    .filter(|a| scope.iter().any(|u| u == &a.uuid))
++    .filter(|a| a.ready)
++    .filter(|a| !busy.contains(&a.uuid))
++    .filter(|a| cooldown_until_ms.get(&a.uuid).copied().unwrap_or(0) <= now)
++    .filter(|a| a.quota_percent.map(|q| q < 100).unwrap_or(true))
++    .min_by_key(|a| {
++      (
++        a.quota_percent.unwrap_or(50),
++        last_used_ms.get(&a.uuid).copied().unwrap_or(0),
++      )
++    })
++}
++
++pub fn is_quota_error(text: &str) -> bool {
++  let lower = text.to_ascii_lowercase();
++  [
++    "额度", "上限", "用完", "耗尽", "quota", "limit reached", "rate limit",
++    "too many requests", "429", "insufficient", "exceeded",
++  ]
++  .iter()
++  .any(|needle| lower.contains(needle) || text.contains(needle))
++}
++
++pub fn health_payload(
++  accounts: &[MagpiePoolAccount],
++  groups: &[MagpiePoolGroup],
++  busy: &HashSet<String>,
++  queue: usize,
++) -> Value {
++  json!({
++    "app": "diehao",
++    "kind": "magpie-bridge",
++    "apiVersion": 1,
++    "bridgeVersion": env!("CARGO_PKG_VERSION"),
++    "capabilities": {"assemble": true, "groups": true, "segments": true},
++    "compat": {"apiVersion": 1, "pairingSchema": 1,
++      "upgradeHint": "插件与桥任一更新都应兼容；若插件提示不兼容，请升级提示的那一端"},
++    "version": env!("CARGO_PKG_VERSION"),
++    "queue": queue,
++    "accounts": accounts.iter().map(|a| json!({
++      "alias": a.alias,
++      "provider": "muse",
++      "topic": "magpie-muse",
++      "ready": a.ready,
++      "busy": busy.contains(&a.uuid),
++      "maxVideoSeconds": a.max_video_seconds,
++      "quotaPercent": a.quota_percent,
++    })).collect::<Vec<_>>(),
++    "groups": groups.iter().map(|g| json!({
++      "name": g.name,
++      "members": g.member_aliases,
++    })).collect::<Vec<_>>(),
++  })
++}
++
++fn percent_decode(raw: &str) -> String {
++  let bytes = raw.as_bytes();
++  let mut out = Vec::with_capacity(bytes.len());
++  let mut i = 0;
++  while i < bytes.len() {
++    if bytes[i] == b'%' && i + 2 < bytes.len() {
++      if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
++        if let Ok(v) = u8::from_str_radix(hex, 16) {
++          out.push(v);
++          i += 3;
++          continue;
++        }
++      }
++    }
++    out.push(bytes[i]);
++    i += 1;
++  }
++  String::from_utf8_lossy(&out).to_string()
++}
++
++fn parse_selection_header(headers: &HashMap<String, String>, name: &str) -> Vec<String> {
++  headers
++    .get(name)
++    .map(|v| {
++      v.split(',')
++        .map(|s| percent_decode(s.trim()))
++        .filter(|s| !s.is_empty())
++        .collect()
++    })
++    .unwrap_or_default()
++}
++
++fn parse_selection_body(body: &Value, key: &str) -> Vec<String> {
++  body
++    .get(key)
++    .and_then(|v| v.as_array())
++    .map(|arr| {
++      arr.iter()
++        .filter_map(|v| v.as_str())
++        .map(|s| s.trim().to_string())
++        .filter(|s| !s.is_empty())
++        .collect()
++    })
++    .unwrap_or_default()
++}
++
++fn task_message(task: &BridgeTask, input_reference: Option<&str>) -> String {
++  let mut lines = vec![
++    format!("[magpie 任务 {}]", task.id),
++    format!("请生成一段视频：{}", task.prompt),
++  ];
++  let mut specs = Vec::new();
++  if let Some(secs) = task.seconds {
++    specs.push(format!("时长 {secs} 秒"));
++  }
++  if let Some(size) = &task.size {
++    specs.push(format!("尺寸 {size}"));
++  }
++  if !specs.is_empty() {
++    lines.push(specs.join("，"));
++  }
++  if let Some(seg) = &task.segment {
++    let idx = seg.get("index").and_then(|v| v.as_u64()).unwrap_or(0);
++    let total = seg.get("total").and_then(|v| v.as_u64()).unwrap_or(0);
++    let start = seg.get("start").and_then(|v| v.as_f64()).unwrap_or(0.0);
++    let end = seg.get("end").and_then(|v| v.as_f64()).unwrap_or(0.0);
++    if total > 1 {
++      lines.push(format!(
++        "这是全片分段 {idx}/{total}（{start}-{end} 秒）。协调性要求：与全片其他分段保持同一角色外观、服装、场景风格、色调与叙事连续性；承接上一段结尾的动作与情绪，不要重复上一段内容；结尾留自然衔接点，不要提前收尾（最后一段则完整收束）。"
++      ));
++    }
++  }
++  if let Some(reference) = input_reference {
++    if !reference.starts_with("data:") {
++      lines.push(format!("参考图：{reference}"));
++    }
++  }
++  lines.push("完成后请直接把视频发在这条对话里。".to_string());
++  lines.join("\n")
++}
++
++// ---------- HTTP ----------
++
++async fn write_response(
++  stream: &mut TcpStream,
++  status: &str,
++  content_type: &str,
++  body: &[u8],
++) -> Result<(), String> {
++  let header = format!(
++    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
++    body.len()
++  );
++  stream
++    .write_all(header.as_bytes())
++    .await
++    .map_err(|e| e.to_string())?;
++  stream.write_all(body).await.map_err(|e| e.to_string())?;
++  stream.flush().await.map_err(|e| e.to_string())
++}
++
++async fn write_json(stream: &mut TcpStream, status: &str, payload: &Value) -> Result<(), String> {
++  write_response(
++    stream,
++    status,
++    "application/json; charset=utf-8",
++    payload.to_string().as_bytes(),
++  )
++  .await
++}
++
++async fn read_http_request(
++  stream: &mut TcpStream,
++) -> Result<(String, HashMap<String, String>, Vec<u8>), String> {
++  let mut buf = Vec::with_capacity(4096);
++  let mut tmp = [0u8; 4096];
++  let header_end = loop {
++    if buf.len() > 262_144 {
++      return Err("HTTP 请求头过大".to_string());
++    }
++    let n = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut tmp))
++      .await
++      .map_err(|_| "读取 HTTP 请求超时".to_string())?
++      .map_err(|e| e.to_string())?;
++    if n == 0 {
++      return Err("连接已关闭".to_string());
++    }
++    buf.extend_from_slice(&tmp[..n]);
++    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
++      break pos;
++    }
++  };
++  let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
++  let mut lines = head.lines();
++  let req_line = lines.next().unwrap_or("").to_string();
++  let mut headers = HashMap::new();
++  for line in lines {
++    if let Some((k, v)) = line.split_once(':') {
++      headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
++    }
++  }
++  let max_body = 64 * 1024 * 1024;
++  let mut body = buf[header_end + 4..].to_vec();
++  if headers
++    .get("transfer-encoding")
++    .map(|v| v.to_ascii_lowercase().contains("chunked"))
++    .unwrap_or(false)
++  {
++    // 简化 chunked 解码：读到连接关闭/超时后按块解析。
++    loop {
++      match tokio::time::timeout(Duration::from_millis(500), stream.read(&mut tmp)).await {
++        Ok(Ok(0)) | Err(_) => break,
++        Ok(Ok(n)) => {
++          body.extend_from_slice(&tmp[..n]);
++          if body.len() > max_body {
++            return Err("请求体过大".to_string());
++          }
++        }
++        Ok(Err(e)) => return Err(e.to_string()),
++      }
++    }
++    let mut decoded = Vec::new();
++    let mut pos = 0usize;
++    while pos < body.len() {
++      let Some(rel) = body[pos..].windows(2).position(|w| w == b"\r\n") else {
++        break;
++      };
++      let size_line = String::from_utf8_lossy(&body[pos..pos + rel]).to_string();
++      let chunk_len =
++        usize::from_str_radix(size_line.split(';').next().unwrap_or("").trim(), 16)
++          .unwrap_or(0);
++      pos += rel + 2;
++      if chunk_len == 0 {
++        break;
++      }
++      let end = (pos + chunk_len).min(body.len());
++      decoded.extend_from_slice(&body[pos..end]);
++      pos = end + 2;
++    }
++    return Ok((req_line, headers, decoded));
++  }
++  let content_len: usize = headers
++    .get("content-length")
++    .and_then(|v| v.parse().ok())
++    .unwrap_or(0);
++  if content_len > max_body {
++    return Err("请求体过大".to_string());
++  }
++  while body.len() < content_len {
++    let n = tokio::time::timeout(Duration::from_secs(30), stream.read(&mut tmp))
++      .await
++      .map_err(|_| "读取 HTTP 请求体超时".to_string())?
++      .map_err(|e| e.to_string())?;
++    if n == 0 {
++      break;
++    }
++    body.extend_from_slice(&tmp[..n]);
++  }
++  body.truncate(content_len);
++  Ok((req_line, headers, body))
++}
++
++async fn handle_connection(mut stream: TcpStream, ctx: ConnCtx) -> Result<(), String> {
++  let (req_line, headers, body) = read_http_request(&mut stream).await?;
++  let mut parts = req_line.split_whitespace();
++  let method = parts.next().unwrap_or("").to_string();
++  let raw_path = parts.next().unwrap_or("/").to_string();
++  let path = raw_path.split('?').next().unwrap_or("/").to_string();
++
++  if method == "GET" && path == "/magpie/health" {
++    let (accounts, groups) = ctx.mgr.magpie_pool_snapshot().await;
++    ctx.pool_count.store(accounts.len(), Ordering::SeqCst);
++    let busy = ctx.state.busy.lock().map(|g| g.clone()).unwrap_or_default();
++    let payload = health_payload(&accounts, &groups, &busy, ctx.state.queue_len());
++    return write_json(&mut stream, "200 OK", &payload).await;
++  }
++
++  let auth_header = headers.get("authorization").map(String::as_str).unwrap_or("");
++  let presented = auth_header
++    .strip_prefix("Bearer ")
++    .or_else(|| auth_header.strip_prefix("bearer "))
++    .map(str::trim)
++    .unwrap_or("");
++  if ctx.token.is_empty() || !constant_time_eq(presented, &ctx.token) {
++    return write_json(
++      &mut stream,
++      "401 Unauthorized",
++      &json!({ "error": { "message": "unauthorized" } }),
++    )
++    .await;
++  }
++
++  if method == "GET" && path == "/v1/models" {
++    return write_json(
++      &mut stream,
++      "200 OK",
++      &json!({ "object": "list", "data": [{ "id": "muse-video", "object": "model", "owned_by": "diehao-magpie-bridge" }] }),
++    )
++    .await;
++  }
++
++  if method == "POST" && (path == "/v1/videos" || path == "/v1/videos/generations") {
++    return create_video(&mut stream, &ctx, &headers, &body).await;
++  }
++  if method == "POST" && path == "/v1/videos/assemble" {
++    return assemble_videos(&mut stream, &ctx, &body).await;
++  }
++  if method == "GET" {
++    if let Some(rest) = path.strip_prefix("/v1/videos/") {
++      if let Some(id) = rest.strip_suffix("/content") {
++        return video_content(&mut stream, &ctx, id).await;
++      }
++      if !rest.contains('/') {
++        let task = ctx
++          .state
++          .tasks
++          .lock()
++          .ok()
++          .and_then(|t| t.get(rest).cloned());
++        return match task {
++          Some(task) => write_json(&mut stream, "200 OK", &task.to_json(ctx.port)).await,
++          None => {
++            write_json(
++              &mut stream,
++              "404 Not Found",
++              &json!({ "error": { "message": format!("任务 {rest} 不存在") } }),
++            )
++            .await
++          }
++        };
++      }
++    }
++  }
++
++  write_json(
++    &mut stream,
++    "404 Not Found",
++    &json!({ "error": { "message": format!("Magpie 桥没有 {method} {path}") } }),
++  )
++  .await
++}
++
++async fn create_video(
++  stream: &mut TcpStream,
++  ctx: &ConnCtx,
++  headers: &HashMap<String, String>,
++  body: &[u8],
++) -> Result<(), String> {
++  let payload: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
++  let prompt = payload
++    .get("prompt")
++    .and_then(|v| v.as_str())
++    .unwrap_or("")
++    .trim()
++    .to_string();
++  if prompt.is_empty() {
++    return write_json(
++      stream,
++      "400 Bad Request",
++      &json!({ "error": { "message": "prompt 不能为空" } }),
++    )
++    .await;
++  }
++  let mut selected_accounts = parse_selection_header(headers, "x-muse-pool-accounts");
++  selected_accounts.extend(parse_selection_body(&payload, "pool_accounts"));
++  let mut selected_groups = parse_selection_header(headers, "x-muse-pool-groups");
++  selected_groups.extend(parse_selection_body(&payload, "pool_groups"));
++  let pinned = payload.get("account").and_then(|v| v.as_str());
++
++  let (accounts, groups) = ctx.mgr.magpie_pool_snapshot().await;
++  if accounts.is_empty() {
++    return write_json(
++      stream,
++      "400 Bad Request",
++      &json!({ "error": { "message": "Magpie 号池为空：请在叠号设置里勾选账号加入号池" } }),
++    )
++    .await;
++  }
++  let scope = match resolve_selection(
++    &accounts,
++    &groups,
++    &selected_accounts,
++    &selected_groups,
++    pinned,
++  ) {
++    Ok(scope) => scope,
++    Err(err) => {
++      return write_json(
++        stream,
++        "400 Bad Request",
++        &json!({ "error": { "message": err } }),
++      )
++      .await;
++    }
++  };
++
++  let idem_key = headers.get("idempotency-key").cloned()
++    .or_else(|| payload.get("idempotency_key").and_then(|v| v.as_str()).map(str::to_string))
++    .filter(|k| !k.trim().is_empty());
++  if let Some(key) = &idem_key {
++    let existing = ctx.state.idempotency.lock().ok()
++      .and_then(|map| map.get(key).cloned());
++    if let Some(existing) = existing {
++      let status = ctx.state.tasks.lock().ok()
++        .and_then(|t| t.get(&existing).map(|t| t.status.clone()))
++        .unwrap_or_else(|| "queued".to_string());
++      return write_json(stream, "202 Accepted", &json!({
++        "id": existing, "jobId": existing, "object": "video",
++        "status": status, "deduplicated": true,
++      })).await;
++    }
++  }
++  let id = format!("vid_{}", uuid::Uuid::new_v4().simple());
++  let task = BridgeTask {
++    id: id.clone(),
++    status: "queued".to_string(),
++    account_alias: None,
++    account_uuid: None,
++    prompt,
++    seconds: payload.get("seconds").and_then(|v| v.as_f64()),
++    size: payload
++      .get("size")
++      .and_then(|v| v.as_str())
++      .map(str::to_string),
++    segment: payload.get("segment").cloned(),
++    media_local_path: None,
++    media_url: None,
++    mime_type: None,
++    text: None,
++    error: None,
++    created_at_ms: now_ms(),
++  };
++  let input_reference = payload
++    .get("input_reference")
++    .and_then(|v| v.as_str())
++    .map(str::to_string);
++  if let Ok(mut tasks) = ctx.state.tasks.lock() {
++    tasks.insert(id.clone(), task.clone());
++  }
++  if let Some(key) = &idem_key {
++    if let Ok(mut map) = ctx.state.idempotency.lock() {
++      map.insert(key.clone(), id.clone());
++    }
++  }
++  let ctx_run = ctx.clone();
++  tauri::async_runtime::spawn(async move {
++    run_task(ctx_run, task, scope, input_reference).await;
++  });
++  write_json(
++    stream,
++    "202 Accepted",
++    &json!({ "id": id, "jobId": id, "object": "video", "status": "queued" }),
++  )
++  .await
++}
++
++fn update_task(state: &BridgeState, id: &str, f: impl FnOnce(&mut BridgeTask)) {
++  if let Ok(mut tasks) = state.tasks.lock() {
++    if let Some(task) = tasks.get_mut(id) {
++      f(task);
++    }
++  }
++}
++
++const MAX_GLOBAL_RUNNING: usize = 4;
++
++async fn run_task(ctx: ConnCtx, task: BridgeTask, scope: Vec<String>, input_reference: Option<String>) {
++  // 全局限流：同时运行任务封顶，其余排队（每账号并发1在选号时另行保证）。
++  loop {
++    let acquired = ctx.state.running.lock().map(|mut n| {
++      if *n < MAX_GLOBAL_RUNNING { *n += 1; true } else { false }
++    }).unwrap_or(false);
++    if acquired { break; }
++    tokio::time::sleep(Duration::from_secs(2)).await;
++  }
++  run_task_inner(&ctx, &task, &scope, &input_reference).await;
++  if let Ok(mut n) = ctx.state.running.lock() {
++    *n = n.saturating_sub(1);
++  }
++}
++
++async fn run_task_inner(ctx: &ConnCtx, task: &BridgeTask, scope: &[String], input_reference: &Option<String>) {
++  let task = task.clone();
++  let scope = scope.to_vec();
++  let input_reference = input_reference.clone();
++  let ctx = ctx.clone();
++  let mut last_error = String::new();
++  for attempt in 0..=MAX_RETRIES {
++    // 等一个可用账号（全忙/全冷却时排队等待，任务状态保持 queued）。
++    let queue_deadline = tokio::time::Instant::now() + Duration::from_secs(30 * 60);
++    let account = loop {
++      let (accounts, _) = ctx.mgr.magpie_pool_snapshot().await;
++      let picked = {
++        let busy = ctx.state.busy.lock().map(|g| g.clone()).unwrap_or_default();
++        let cooldown = ctx
++          .state
++          .cooldown_until_ms
++          .lock()
++          .map(|g| g.clone())
++          .unwrap_or_default();
++        let last_used = ctx
++          .state
++          .last_used_ms
++          .lock()
++          .map(|g| g.clone())
++          .unwrap_or_default();
++        pick_account(&accounts, &scope, &busy, &cooldown, &last_used, now_ms())
++          .cloned()
++      };
++      if let Some(acc) = picked {
++        // 原子占位：并发任务可能同时挑中同一账号，占位失败就重挑。
++        let claimed = ctx
++          .state
++          .busy
++          .lock()
++          .map(|mut busy| busy.insert(acc.uuid.clone()))
++          .unwrap_or(false);
++        if claimed {
++          break acc;
++        }
++        continue;
++      }
++      // 范围内没有任何已登录账号时直接失败，不空等。
++      let any_ready = accounts
++        .iter()
++        .any(|a| scope.iter().any(|u| u == &a.uuid) && a.ready);
++      if !any_ready {
++        last_error = "所选账号均未登录或不在号池中".to_string();
++        break_loop_fail(&ctx, &task, &last_error);
++        return;
++      }
++      if tokio::time::Instant::now() >= queue_deadline {
++        last_error = "排队超时：所选账号长期忙碌、冷却或额度耗尽".to_string();
++        break_loop_fail(&ctx, &task, &last_error);
++        return;
++      }
++      tokio::time::sleep(Duration::from_secs(3)).await;
++    };
++
++    update_task(&ctx.state, &task.id, |t| {
++      t.status = "running".to_string();
++      t.account_alias = Some(account.alias.clone());
++      t.account_uuid = Some(account.uuid.clone());
++    });
++    if let Ok(mut last) = ctx.state.last_used_ms.lock() {
++      last.insert(account.uuid.clone(), now_ms());
++    }
++
++    let attachments = input_reference
++      .as_deref()
++      .and_then(data_url_attachment)
++      .into_iter()
++      .collect::<Vec<_>>();
++    let message = task_message(&task, input_reference.as_deref());
++    let result = ctx
++      .mgr
++      .send_magpie_task(&ctx.app, &account.uuid, &message, attachments, TASK_TIMEOUT)
++      .await;
++
++    if let Ok(mut busy) = ctx.state.busy.lock() {
++      busy.remove(&account.uuid);
++    }
++
++    match result {
++      Ok(reply) => {
++        let video = reply.media.iter().find(|m| {
++          m.kind == "video"
++            || m.mime_type
++              .as_deref()
++              .map(|mime| mime.starts_with("video/"))
++              .unwrap_or(false)
++        });
++        if let Some(media) = video {
++          let local_path = media.local_path.clone();
++          let media_url = if media.url.trim().is_empty() {
++            None
++          } else {
++            Some(media.url.clone())
++          };
++          let mime = media.mime_type.clone();
++          update_task(&ctx.state, &task.id, |t| {
++            t.status = "completed".to_string();
++            t.media_local_path = local_path;
++            t.media_url = media_url;
++            t.mime_type = mime;
++            t.text = Some(reply.text.clone());
++            t.error = None;
++          });
++          return;
++        }
++        // 纯文本回复：额度类文案冷却换号，其余也换号重试，耗尽后如实失败。
++        last_error = if reply.text.trim().is_empty() {
++          "账号回复里没有视频".to_string()
++        } else {
++          format!("账号回复里没有视频：{}", reply.text.trim())
++        };
++        cool_down(&ctx.state, &account.uuid, &last_error);
++      }
++      Err(err) => {
++        last_error = err;
++        cool_down(&ctx.state, &account.uuid, &last_error);
++      }
++    }
++    if attempt < MAX_RETRIES {
++      update_task(&ctx.state, &task.id, |t| {
++        t.status = "queued".to_string();
++        t.error = Some(format!("第 {} 次尝试失败，换号重试：{last_error}", attempt + 1));
++      });
++    }
++  }
++  break_loop_fail(&ctx, &task, &last_error);
++}
++
++fn break_loop_fail(ctx: &ConnCtx, task: &BridgeTask, error: &str) {
++  update_task(&ctx.state, &task.id, |t| {
++    t.status = "failed".to_string();
++    t.error = Some(error.to_string());
++  });
++}
++
++fn cool_down(state: &BridgeState, uuid: &str, error: &str) {
++  let span = if is_quota_error(error) {
++    QUOTA_COOLDOWN_MS
++  } else {
++    FAIL_COOLDOWN_MS
++  };
++  if let Ok(mut cooldown) = state.cooldown_until_ms.lock() {
++    cooldown.insert(uuid.to_string(), now_ms().saturating_add(span));
++  }
++}
++
++fn data_url_attachment(
++  reference: &str,
++) -> Option<crate::protocol_client::DirectUploadAttachment> {
++  let rest = reference.strip_prefix("data:")?;
++  let (mime, b64) = rest.split_once(";base64,")?;
++  Some(crate::protocol_client::DirectUploadAttachment {
++    name: "reference".to_string(),
++    mime_type: mime.to_string(),
++    data_base64: b64.to_string(),
++    size: b64.len() * 3 / 4,
++    local_path: None,
++  })
++}
++
++async fn resolve_media_file(ctx: &ConnCtx, task: &BridgeTask) -> Option<PathBuf> {
++  let local = task.media_local_path.as_deref()?.trim();
++  if local.is_empty() {
++    return None;
++  }
++  let path = PathBuf::from(local);
++  if path.is_absolute() {
++    return path.exists().then_some(path);
++  }
++  let candidate = ctx
++    .mgr
++    .magpie_app_data_dir()
++    .await
++    .join("media_cache")
++    .join(local);
++  candidate.exists().then_some(candidate)
++}
++
++async fn video_content(stream: &mut TcpStream, ctx: &ConnCtx, id: &str) -> Result<(), String> {
++  let task = ctx.state.tasks.lock().ok().and_then(|t| t.get(id).cloned());
++  let Some(task) = task else {
++    return write_json(
++      stream,
++      "404 Not Found",
++      &json!({ "error": { "message": format!("任务 {id} 不存在") } }),
++    )
++    .await;
++  };
++  if task.status != "completed" {
++    return write_json(
++      stream,
++      "409 Conflict",
++      &json!({ "error": { "message": format!("任务尚未完成（{}）", task.status) }, "status": task.status }),
++    )
++    .await;
++  }
++  if let Some(path) = resolve_media_file(ctx, &task).await {
++    // 流式回文件，不整段读进内存，也不把本地绝对路径暴露给 agent。
++    match tokio::fs::File::open(&path).await {
++      Ok(mut file) => {
++        use tokio::io::{AsyncReadExt, AsyncWriteExt};
++        let len = file.metadata().await.map(|m| m.len()).unwrap_or(0);
++        let mime = task.mime_type.as_deref().unwrap_or("video/mp4");
++        let head = format!(
++          "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
++        );
++        stream.write_all(head.as_bytes()).await.map_err(|e| e.to_string())?;
++        let mut buf = vec![0u8; 64 * 1024];
++        loop {
++          let n = file.read(&mut buf).await.map_err(|e| e.to_string())?;
++          if n == 0 { break; }
++          stream.write_all(&buf[..n]).await.map_err(|e| e.to_string())?;
++        }
++        let _ = stream.flush().await;
++        return Ok(());
++      }
++      Err(err) => {
++        return write_json(
++          stream,
++          "500 Internal Server Error",
++          &json!({ "error": { "message": format!("读取成片失败: {err}") } }),
++        )
++        .await;
++      }
++    }
++  }
++  if let Some(url) = task.media_url.as_deref().filter(|u| u.starts_with("http")) {
++    // 本地缓存缺失时尝试直取远程成片（公开链接才行，失败如实报错）。
++    match reqwest::get(url).await {
++      Ok(resp) if resp.status().is_success() => {
++        if let Ok(bytes) = resp.bytes().await {
++          let mime = task.mime_type.as_deref().unwrap_or("video/mp4");
++          return write_response(stream, "200 OK", mime, &bytes).await;
++        }
++      }
++      _ => {}
++    }
++  }
++  write_json(
++    stream,
++    "404 Not Found",
++    &json!({ "error": { "message": "成片文件不在本地缓存中" }, "media_url": task.media_url }),
++  )
++  .await
++}
++
++async fn assemble_videos(stream: &mut TcpStream, ctx: &ConnCtx, body: &[u8]) -> Result<(), String> {
++  let payload: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
++  let segment_ids: Vec<String> = payload
++    .get("segment_ids")
++    .and_then(|v| v.as_array())
++    .map(|arr| {
++      arr.iter()
++        .filter_map(|v| v.as_str().map(str::to_string))
++        .collect()
++    })
++    .unwrap_or_default();
++  if segment_ids.len() < 2 {
++    return write_json(
++      stream,
++      "400 Bad Request",
++      &json!({ "error": { "message": "assemble 至少需要 2 个 segment_ids" } }),
++    )
++    .await;
++  }
++  // 按段号拼接：调用方顺序不可靠时以任务记录的 segment.index 为准。
++  let mut segment_ids = segment_ids;
++  segment_ids.sort_by_key(|id| {
++    ctx.state.tasks.lock().ok()
++      .and_then(|t| t.get(id).and_then(|task| task.segment.as_ref()
++        .and_then(|seg| seg.get("index")).and_then(|v| v.as_u64())))
++      .unwrap_or(u64::MAX)
++  });
++  let mut segment_files: Vec<PathBuf> = Vec::new();
++  let mut segment_report: Vec<Value> = Vec::new();
++  for id in &segment_ids {
++    let task = ctx.state.tasks.lock().ok().and_then(|t| t.get(id).cloned());
++    match task {
++      Some(task) if task.status == "completed" => {
++        match resolve_media_file(ctx, &task).await {
++          Some(path) => {
++            segment_report.push(json!({ "id": id, "status": "completed", "url": format!("http://127.0.0.1:{}/v1/videos/{id}/content", ctx.port) }));
++            segment_files.push(path);
++          }
++          None => segment_report.push(json!({ "id": id, "status": "completed", "error": "分段文件不在本地缓存，无法拼接" })),
++        }
++      }
++      Some(task) => segment_report.push(json!({ "id": id, "status": task.status, "error": task.error })),
++      None => segment_report.push(json!({ "id": id, "status": "missing" })),
++    }
++  }
++  if segment_files.len() != segment_ids.len() {
++    return write_json(
++      stream,
++      "409 Conflict",
++      &json!({
++        "error": { "message": "分段未全部就绪或文件缺失，未拼接" },
++        "segments": segment_report,
++      }),
++    )
++    .await;
++  }
++
++  let assembled_id = format!("vid_{}", uuid::Uuid::new_v4().simple());
++  let cache_dir = ctx.mgr.magpie_app_data_dir().await.join("media_cache");
++  let _ = tokio::fs::create_dir_all(&cache_dir).await;
++  let output = cache_dir.join(format!("magpie-assembled-{assembled_id}.mp4"));
++  match ffmpeg_concat(&segment_files, &output).await {
++    Ok(()) => {
++      if let Some(download_dir) = ctx.mgr.magpie_download_directory().await {
++        let _ = tokio::fs::create_dir_all(&download_dir).await;
++        let _ = tokio::fs::copy(
++          &output,
++          download_dir.join(format!("magpie-{assembled_id}.mp4")),
++        )
++        .await;
++      }
++      let task = BridgeTask {
++        id: assembled_id.clone(),
++        status: "completed".to_string(),
++        account_alias: None,
++        account_uuid: None,
++        prompt: payload
++          .get("prompt")
++          .and_then(|v| v.as_str())
++          .unwrap_or("")
++          .to_string(),
++        seconds: payload.get("seconds").and_then(|v| v.as_f64()),
++        size: None,
++        segment: None,
++        media_local_path: Some(output.to_string_lossy().to_string()),
++        media_url: None,
++        mime_type: Some("video/mp4".to_string()),
++        text: Some(format!("已拼接 {} 个分段", segment_files.len())),
++        error: None,
++        created_at_ms: now_ms(),
++      };
++      if let Ok(mut tasks) = ctx.state.tasks.lock() {
++        tasks.insert(assembled_id.clone(), task.clone());
++      }
++      write_json(stream, "200 OK", &task.to_json(ctx.port)).await
++    }
++    Err(err) => {
++      // 无 ffmpeg / 拼接失败降级：按分段顺序生成 m3u8 播放列表并如实说明，
++      // 不假装拼成了单个 mp4；分段文件清单在 segments 里。
++      let mut playlist = String::from("#EXTM3U\n#EXT-X-VERSION:3\n");
++      for id in &segment_ids {
++        let secs = ctx.state.tasks.lock().ok()
++          .and_then(|t| t.get(id).and_then(|task| task.seconds))
++          .unwrap_or(30.0);
++        playlist.push_str(&format!(
++          "#EXTINF:{secs:.1},\nhttp://127.0.0.1:{}/v1/videos/{id}/content\n", ctx.port));
++      }
++      playlist.push_str("#EXT-X-ENDLIST\n");
++      let list_name = format!("magpie-playlist-{assembled_id}.m3u8");
++      let _ = tokio::fs::write(cache_dir.join(&list_name), &playlist).await;
++      let task = BridgeTask {
++        id: assembled_id.clone(),
++        status: "completed".to_string(),
++        account_alias: None,
++        account_uuid: None,
++        prompt: payload.get("prompt").and_then(|v| v.as_str()).unwrap_or("").to_string(),
++        seconds: payload.get("seconds").and_then(|v| v.as_f64()),
++        size: None,
++        segment: None,
++        media_local_path: Some(list_name),
++        media_url: None,
++        mime_type: Some("application/vnd.apple.mpegurl".to_string()),
++        text: Some(format!("本机无可用 ffmpeg 或拼接失败（{err}），未拼成单个 mp4；返回按顺序播放各分段的 m3u8 播放列表。")),
++        error: None,
++        created_at_ms: now_ms(),
++      };
++      if let Ok(mut tasks) = ctx.state.tasks.lock() {
++        tasks.insert(assembled_id.clone(), task.clone());
++      }
++      let mut body = task.to_json(ctx.port);
++      body["segments"] = json!(segment_report);
++      body["assembled"] = json!(false);
++      write_json(stream, "200 OK", &body).await
++    }
++  }
++}
++
++/// 随包 sidecar 优先（与 exe 同目录的 ffmpeg，便携版/安装包自带），
++/// 其次开发目录 binaries/，最后 PATH。主人不需要自己装 ffmpeg。
++pub fn resolve_ffmpeg_binary() -> Option<PathBuf> {
++  #[cfg(windows)]
++  let exe_name = "ffmpeg.exe";
++  #[cfg(not(windows))]
++  let exe_name = "ffmpeg";
++  if let Ok(cur) = std::env::current_exe() {
++    if let Some(dir) = cur.parent() {
++      let bundled = dir.join(exe_name);
++      if bundled.is_file() { return Some(bundled); }
++    }
++  }
++  let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
++  for name in [exe_name.to_string(), "ffmpeg-x86_64-pc-windows-msvc.exe".to_string(),
++               "ffmpeg-aarch64-apple-darwin".to_string(), "ffmpeg-x86_64-apple-darwin".to_string()] {
++    let dev = manifest.join("binaries").join(name);
++    if dev.is_file() { return Some(dev); }
++  }
++  if let Some(path_var) = std::env::var_os("PATH") {
++    for dir in std::env::split_paths(&path_var) {
++      let cand = dir.join(exe_name);
++      if cand.is_file() { return Some(cand); }
++    }
++  }
++  None
++}
++
++/// ffmpeg concat 拼接并统一转码（1280x720 / 30fps / H.264 + AAC），
++/// 保证不同账号出的分段参数不一致也能拼。ffmpeg 不可用时如实报错。
++async fn ffmpeg_concat(files: &[PathBuf], output: &PathBuf) -> Result<(), String> {
++  let list_path = output.with_extension("concat.txt");
++  let mut list = String::new();
++  for file in files {
++    let escaped = file.to_string_lossy().replace('\'', "'\\''");
++    list.push_str(&format!("file '{escaped}'\n"));
++  }
++  tokio::fs::write(&list_path, list)
++    .await
++    .map_err(|e| e.to_string())?;
++  let result = tokio::process::Command::new(resolve_ffmpeg_binary().unwrap_or_else(|| PathBuf::from("ffmpeg")))
++    .args([
++      "-y",
++      "-f",
++      "concat",
++      "-safe",
++      "0",
++      "-i",
++    ])
++    .arg(&list_path)
++    .args([
++      "-vf",
++      "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,fps=30",
++      "-c:v",
++      "libx264",
++      "-preset",
++      "medium",
++      "-crf",
++      "20",
++      "-c:a",
++      "aac",
++      "-movflags",
++      "+faststart",
++    ])
++    .arg(output)
++    .output()
++    .await;
++  let _ = tokio::fs::remove_file(&list_path).await;
++  match result {
++    Ok(out) if out.status.success() && output.exists() => Ok(()),
++    Ok(out) => Err(format!(
++      "ffmpeg 退出码 {:?}: {}",
++      out.status.code(),
++      String::from_utf8_lossy(&out.stderr)
++        .lines()
++        .last()
++        .unwrap_or("")
++    )),
++    Err(err) => Err(format!("无法运行 ffmpeg（请确认已安装并在 PATH 中）: {err}")),
++  }
++}
++
++#[cfg(test)]
++mod tests {
++  use super::*;
++
++  fn acc(alias: &str, quota: Option<u8>) -> MagpiePoolAccount {
++    MagpiePoolAccount {
++      uuid: format!("uuid-{alias}"),
++      alias: alias.to_string(),
++      ready: true,
++      max_video_seconds: 30,
++      quota_percent: quota,
++    }
++  }
++
++  #[test]
++  fn selection_expands_groups_and_rejects_unknown() {
++    let accounts = vec![acc("甲", Some(10)), acc("乙", Some(20)), acc("丙", Some(30))];
++    let groups = vec![MagpiePoolGroup {
++      name: "视频组".to_string(),
++      member_aliases: vec!["甲".into(), "乙".into()],
++      member_uuids: vec!["uuid-甲".into(), "uuid-乙".into()],
++    }];
++    let scope = resolve_selection(&accounts, &groups, &["丙".into()], &["视频组".into()], None)
++      .unwrap();
++    assert_eq!(scope.len(), 3);
++    let pinned = resolve_selection(&accounts, &groups, &[], &[], Some("乙")).unwrap();
++    assert_eq!(pinned, vec!["uuid-乙".to_string()]);
++    let all = resolve_selection(&accounts, &groups, &[], &[], None).unwrap();
++    assert_eq!(all.len(), 3);
++    let err = resolve_selection(&accounts, &groups, &["丁".into()], &["不存在组".into()], None)
++      .unwrap_err();
++    assert!(err.contains("丁") && err.contains("@不存在组"));
++  }
++
++  #[test]
++  fn pick_prefers_idle_low_quota_and_respects_cooldown() {
++    let accounts = vec![acc("甲", Some(80)), acc("乙", Some(10)), acc("丙", Some(10))];
++    let scope: Vec<String> = accounts.iter().map(|a| a.uuid.clone()).collect();
++    let busy: HashSet<String> = ["uuid-乙".to_string()].into_iter().collect();
++    let picked = pick_account(&accounts, &scope, &busy, &HashMap::new(), &HashMap::new(), 1000)
++      .unwrap();
++    assert_eq!(picked.alias, "丙");
++    let cooldown: HashMap<String, u64> = [("uuid-丙".to_string(), 9999)].into_iter().collect();
++    let picked = pick_account(&accounts, &scope, &busy, &cooldown, &HashMap::new(), 1000).unwrap();
++    assert_eq!(picked.alias, "甲");
++  }
++
++  #[test]
++  fn health_shape_matches_plugin_contract() {
++    let accounts = vec![acc("甲", Some(40))];
++    let groups = vec![MagpiePoolGroup {
++      name: "视频组".into(),
++      member_aliases: vec!["甲".into()],
++      member_uuids: vec!["uuid-甲".into()],
++    }];
++    let payload = health_payload(&accounts, &groups, &HashSet::new(), 2);
++    assert_eq!(payload["app"], "diehao");
++    assert_eq!(payload["kind"], "magpie-bridge");
++    assert_eq!(payload["queue"], 2);
++    assert_eq!(payload["accounts"][0]["topic"], "magpie-muse");
++    assert_eq!(payload["accounts"][0]["maxVideoSeconds"], 30);
++    assert_eq!(payload["accounts"][0]["quotaPercent"], 40);
++    assert_eq!(payload["groups"][0]["members"][0], "甲");
++    // health 不应泄露 uuid
++    assert!(!payload.to_string().contains("uuid-甲"));
++  }
++
++  #[test]
++  fn quota_error_detection_and_percent_decode() {
++    assert!(is_quota_error("额度已用完"));
++    assert!(is_quota_error("Rate limit exceeded"));
++    assert!(!is_quota_error("网络抖动"));
++    assert_eq!(percent_decode("%E5%B0%8F%E5%8F%B7%E4%B8%80"), "小号一");
++  }
++
++  /// 契约测试：apiVersion/capabilities/compat 形状，字段只增不删。
++  /// 旧插件忽略未知字段、新插件按 capabilities 降级，靠的就是这些字段稳定。
++  #[test]
++  fn health_contract_versioning() {
++    let payload = health_payload(&[], &[], &HashSet::new(), 0);
++    assert_eq!(payload["apiVersion"], 1);
++    assert_eq!(payload["capabilities"]["assemble"], true);
++    assert_eq!(payload["capabilities"]["groups"], true);
++    assert_eq!(payload["capabilities"]["segments"], true);
++    assert_eq!(payload["compat"]["pairingSchema"], 1);
++    assert!(payload["bridgeVersion"].is_string());
++    assert!(payload["version"].is_string());
++    assert!(payload["accounts"].is_array());
++    assert!(payload["groups"].is_array());
++  }
++
++  /// 旧配对文件（无 schema / 带未知字段）仍可解析：serde default + 忽略未知字段。
++  #[test]
++  fn own_config_tolerates_old_and_unknown_fields() {
++    let old: crate::session_manager::MagpieOwnConfigForTest =
++      serde_json::from_str(r#"{"bridge":{"enabled":true,"port":19733,"token":"x","future":1},"unknown":true}"#)
++        .unwrap();
++    assert!(old.bridge.enabled);
++    assert_eq!(old.bridge.port, 19733);
++    let empty: crate::session_manager::MagpieOwnConfigForTest =
++      serde_json::from_str("{}").unwrap();
++    assert!(!empty.bridge.enabled);
++  }
++}
+diff --git a/src-tauri/src/session_manager/accounts_proxy.rs b/src-tauri/src/session_manager/accounts_proxy.rs
+index 76ac966..94f33c6 100644
+--- a/src-tauri/src/session_manager/accounts_proxy.rs
++++ b/src-tauri/src/session_manager/accounts_proxy.rs
+@@ -187,6 +187,8 @@ impl SessionManager {
+         lightweight_chat: provider_id.is_xiaodou() || provider_id.is_dot(),
+         cue_agents: Vec::new(),
+         active_cue_agent_uid: None,
++        magpie_pool: false,
++        max_video_seconds: None,
+       };
+       if new_record.proxy_pool_id.is_some() {
+         if let Ok(Some(eff)) = Self::resolve_account_effective_proxy(&locked.store, &new_record) {
+diff --git a/src-tauri/src/session_manager/cloud_sync.rs b/src-tauri/src/session_manager/cloud_sync.rs
+index 63f98d2..646e1bb 100644
+--- a/src-tauri/src/session_manager/cloud_sync.rs
++++ b/src-tauri/src/session_manager/cloud_sync.rs
+@@ -1024,9 +1024,7 @@ impl SessionManager {
+           for topic in dc.archived_topics {
+             Self::merge_chat_topic(existing, topic);
+           }
+-          if existing.archived_topics.len() > 30 {
+-            existing.archived_topics.truncate(30);
+-          }
++          crate::storage::truncate_archived_topics(&mut existing.archived_topics);
+         } else {
+           locked.store.cue_direct_chats.push(dc);
+         }
+diff --git a/src-tauri/src/session_manager/direct_chat.rs b/src-tauri/src/session_manager/direct_chat.rs
+index a3f101e..697f36f 100644
+--- a/src-tauri/src/session_manager/direct_chat.rs
++++ b/src-tauri/src/session_manager/direct_chat.rs
+@@ -3243,9 +3243,7 @@ impl SessionManager {
+     };
+     chat.archived_topics.retain(|t| t.id != topic_id);
+     chat.archived_topics.insert(0, archived);
+-    if chat.archived_topics.len() > 30 {
+-      chat.archived_topics.truncate(30);
+-    }
++    crate::storage::truncate_archived_topics(&mut chat.archived_topics);
+   }
+ 
+   pub async fn clear_direct_chat(
+diff --git a/src-tauri/src/session_manager/magpie.rs b/src-tauri/src/session_manager/magpie.rs
+new file mode 100644
+index 0000000..c38914b
+--- /dev/null
++++ b/src-tauri/src/session_manager/magpie.rs
+@@ -0,0 +1,585 @@
++use super::*;
++
++/// Magpie 号池账号快照（给 magpie_bridge 用，不含任何凭据）。
++#[derive(Debug, Clone)]
++pub struct MagpiePoolAccount {
++  pub uuid: String,
++  pub alias: String,
++  pub ready: bool,
++  pub max_video_seconds: u32,
++  pub quota_percent: Option<u8>,
++}
++
++#[derive(Debug, Clone)]
++pub struct MagpiePoolGroup {
++  pub name: String,
++  pub member_aliases: Vec<String>,
++  pub member_uuids: Vec<String>,
++}
++
++#[derive(Debug, Clone)]
++pub struct MagpieTaskReply {
++  pub text: String,
++  pub media: Vec<GroupMediaAttachment>,
++  pub thread_url: Option<String>,
++}
++
++pub const MAGPIE_DEFAULT_MAX_VIDEO_SECONDS: u32 = 30;
++
++
++/// 桥自己的配置文件（app data/magpie-bridge-config.json）为准：
++/// 号池勾选、单段秒数、桥开关/端口/token 都存这里，不依赖叠号账号数据结构。
++/// AccountRecord 上的 magpie_pool/max_video_seconds 只作镜像兼容（serde default）。
++#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
++#[serde(rename_all = "camelCase", default)]
++pub struct MagpieOwnConfig {
++  pub schema: u32,
++  pub bridge: crate::storage::MagpieBridgeConfig,
++  pub accounts: std::collections::HashMap<String, MagpieOwnAccount>,
++}
++#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
++#[serde(rename_all = "camelCase", default)]
++pub struct MagpieOwnAccount {
++  pub joined: bool,
++  pub max_video_seconds: Option<u32>,
++}
++pub fn magpie_own_config_path(app_data_dir: &std::path::Path) -> PathBuf {
++  app_data_dir.join("magpie-bridge-config.json")
++}
++pub fn load_magpie_own_config(app_data_dir: &std::path::Path) -> Option<MagpieOwnConfig> {
++  let raw = std::fs::read_to_string(magpie_own_config_path(app_data_dir)).ok()?;
++  serde_json::from_str(&raw).ok()
++}
++pub fn save_magpie_own_config(app_data_dir: &std::path::Path, cfg: &MagpieOwnConfig) {
++  let mut cfg = cfg.clone();
++  cfg.schema = 1;
++  if let Ok(raw) = serde_json::to_string_pretty(&cfg) {
++    let path = magpie_own_config_path(app_data_dir);
++    let tmp = app_data_dir.join(".magpie-bridge-config.json.tmp");
++    if std::fs::write(&tmp, raw).is_ok() {
++      restrict_file_permissions(&tmp);
++      if std::fs::rename(&tmp, &path).is_ok() {
++        restrict_file_permissions(&path);
++      }
++    }
++  }
++}
++/// 配对文件 magpie-bridge.json {schema,port,token}：插件自动读取，零复制。
++/// 桥关闭时删除，避免插件连到已停的桥。
++pub fn write_magpie_pairing(app_data_dir: &std::path::Path, cfg: &crate::storage::MagpieBridgeConfig) {
++  let path = app_data_dir.join("magpie-bridge.json");
++  if !cfg.enabled {
++    let _ = std::fs::remove_file(&path);
++    return;
++  }
++  let body = serde_json::json!({
++    "schema": 1, "app": "diehao", "kind": "magpie-bridge",
++    "port": cfg.port, "token": cfg.token,
++    "endpoint": format!("http://127.0.0.1:{}/v1", cfg.port),
++  });
++  // 原子落盘：先写临时文件收紧权限再 rename，插件不会读到半截文件。
++  let tmp = app_data_dir.join(".magpie-bridge.json.tmp");
++  if std::fs::write(&tmp, body.to_string()).is_ok() {
++    restrict_file_permissions(&tmp);
++    if std::fs::rename(&tmp, &path).is_ok() {
++      restrict_file_permissions(&path);
++    }
++  }
++}
++fn restrict_file_permissions(path: &std::path::Path) {
++  #[cfg(unix)]
++  {
++    use std::os::unix::fs::PermissionsExt;
++    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
++  }
++  #[cfg(windows)]
++  {
++    // 尽力收紧：只留当前用户完全控制（失败不阻断，文件本就在用户 app data 下）。
++    if let Ok(user) = std::env::var("USERNAME") {
++      let _ = std::process::Command::new("icacls")
++        .arg(path).args(["/inheritance:r", "/grant:r", &format!("{user}:F")])
++        .output();
++    }
++  }
++}
++
++impl SessionManager {
++  /// 已加入号池的 Muse 账号 + 只含已加入成员的分组。
++  pub async fn magpie_pool_snapshot(&self) -> (Vec<MagpiePoolAccount>, Vec<MagpiePoolGroup>) {
++    let locked = self.inner.lock().await;
++    let own = load_magpie_own_config(&locked.app_data_dir);
++    let joined_of = |a: &AccountRecord| -> Option<Option<u32>> {
++      match &own {
++        Some(cfg) => cfg.accounts.get(&a.uuid).and_then(|c| {
++          if c.joined { Some(c.max_video_seconds) } else { None }
++        }),
++        None => {
++          if a.magpie_pool { Some(a.max_video_seconds) } else { None }
++        }
++      }
++    };
++    let accounts: Vec<MagpiePoolAccount> = locked
++      .store
++      .accounts
++      .iter()
++      .filter(|a| a.provider_id.is_muse())
++      .filter_map(|a| {
++        let secs = joined_of(a)?;
++        Some(MagpiePoolAccount {
++          uuid: a.uuid.clone(),
++          alias: a.alias.clone(),
++          ready: a.auth_state == AuthState::Authenticated,
++          max_video_seconds: secs
++            .filter(|n| *n > 0)
++            .unwrap_or(MAGPIE_DEFAULT_MAX_VIDEO_SECONDS),
++          quota_percent: a.quota_percent,
++        })
++      })
++      .collect();
++    let pool_uuids: HashSet<&str> = accounts.iter().map(|a| a.uuid.as_str()).collect();
++    let alias_of = |uuid: &str| {
++      accounts
++        .iter()
++        .find(|a| a.uuid == uuid)
++        .map(|a| a.alias.clone())
++    };
++    let groups = locked
++      .store
++      .group_chats
++      .iter()
++      .filter_map(|g| {
++        let member_uuids: Vec<String> = g
++          .members
++          .iter()
++          .filter(|m| m.provider_id.is_muse() && pool_uuids.contains(m.uuid.as_str()))
++          .map(|m| m.uuid.clone())
++          .collect();
++        if member_uuids.is_empty() {
++          return None;
++        }
++        let member_aliases = member_uuids
++          .iter()
++          .filter_map(|u| alias_of(u))
++          .collect::<Vec<_>>();
++        Some(MagpiePoolGroup {
++          name: g.name.clone(),
++          member_aliases,
++          member_uuids,
++        })
++      })
++      .collect();
++    (accounts, groups)
++  }
++
++  pub async fn magpie_app_data_dir(&self) -> PathBuf {
++    self.inner.lock().await.app_data_dir.clone()
++  }
++
++  pub async fn magpie_download_directory(&self) -> Option<PathBuf> {
++    self
++      .inner
++      .lock()
++      .await
++      .store
++      .settings
++      .download_directory
++      .clone()
++  }
++
++  /// 给账号建固定 magpie-muse 旁聊（已存在则复用），不切换当前话题。
++  /// 若 magpie-muse 正是当前话题则什么都不做（它已经在了）。
++  pub async fn ensure_magpie_topic(&self, app: &AppHandle, uuid: &str) -> Result<(), String> {
++    let uuid = normalize_uuid(uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
++    let snap = {
++      let mut locked = self.inner.lock().await;
++      let acc = locked
++        .store
++        .accounts
++        .iter()
++        .find(|a| a.provider_id.is_muse() && a.uuid == uuid)
++        .ok_or_else(|| "未找到对应的 Muse 账号".to_string())?;
++      if !acc.magpie_pool {
++        return Err("该账号未加入 Magpie 号池".to_string());
++      }
++      let pos = match locked.store.cue_direct_chats.iter().position(|c| {
++        c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &ProviderId::muse()
++          && c.account_uuid == uuid
++      }) {
++        Some(pos) => pos,
++        None => {
++          locked.store.cue_direct_chats.push(CueDirectChatRecord {
++            provider_id: Some(ProviderId::muse()),
++            account_uuid: uuid.clone(),
++            thread_url: None,
++            last_remote_event_id: None,
++            active_topic_id: None,
++            active_topic_title: None,
++            archived_topics: Vec::new(),
++            messages: Vec::new(),
++          });
++          locked.store.cue_direct_chats.len() - 1
++        }
++      };
++      let chat = &mut locked.store.cue_direct_chats[pos];
++      let is_active = chat.active_topic_id.as_deref() == Some(crate::storage::MAGPIE_TOPIC_ID);
++      if !is_active
++        && !chat
++          .archived_topics
++          .iter()
++          .any(|t| t.id == crate::storage::MAGPIE_TOPIC_ID)
++      {
++        chat.archived_topics.push(DirectChatTopic {
++          id: crate::storage::MAGPIE_TOPIC_ID.to_string(),
++          title: crate::storage::MAGPIE_TOPIC_ID.to_string(),
++          thread_url: None,
++          last_remote_event_id: None,
++          updated_at_ms: now_ms(),
++          messages: Vec::new(),
++        });
++        locked.persist_metadata()?;
++        self.mark_store_dirty();
++      }
++      Self::snapshot_from_locked(&locked)
++    };
++    self.emit_snapshot(app, &snap);
++    Ok(())
++  }
++
++  /// 桥开启/账号加入时，给所有已加入账号补建 magpie-muse 旁聊。
++  pub async fn ensure_magpie_topics_for_pool(self: &Arc<Self>, app: &AppHandle) {
++    let (accounts, _) = self.magpie_pool_snapshot().await;
++    for acc in accounts {
++      if let Err(err) = self.ensure_magpie_topic(app, &acc.uuid).await {
++        eprintln!("[magpie] ensure topic for {} failed: {err}", acc.alias);
++      }
++    }
++  }
++
++  /// 在账号的 magpie-muse 旁聊后台执行一条任务并等待回复完成。
++  ///
++  /// 不切换用户当前话题：消息直接追加进 archived 里的 magpie-muse topic，
++  /// 复用 dispatch_direct_turn 发送管线；update_direct_reply 本来就会在
++  /// archived_topics 里按 msg_id 找消息并回写该 topic 的 thread_url，
++  /// 所以回复、媒体、thread_url 都落回 magpie-muse 旁聊。
++  pub async fn send_magpie_task(
++    self: &Arc<Self>,
++    app: &AppHandle,
++    uuid: &str,
++    content: &str,
++    attachments: Vec<crate::protocol_client::DirectUploadAttachment>,
++    timeout: std::time::Duration,
++  ) -> Result<MagpieTaskReply, String> {
++    let uuid = normalize_uuid(uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
++    self.ensure_magpie_topic(app, &uuid).await?;
++    let key = AccountKey {
++      provider_id: ProviderId::muse(),
++      uuid: uuid.clone(),
++    };
++    let content = content.trim().to_string();
++    if content.is_empty() && attachments.is_empty() {
++      return Err("任务内容不能为空".to_string());
++    }
++
++    let (proxy_url, timezone, bound_thread, last_remote_event_id, context_prompt, user_msg_id, assistant_msg_id, snap) = {
++      let mut locked = self.inner.lock().await;
++      let acc = locked
++        .store
++        .accounts
++        .iter()
++        .find(|a| a.provider_id.is_muse() && a.uuid == uuid)
++        .ok_or_else(|| "未找到对应的 Muse 账号".to_string())?
++        .clone();
++      if !acc.magpie_pool {
++        return Err("该账号未加入 Magpie 号池".to_string());
++      }
++      if acc.auth_state != AuthState::Authenticated {
++        return Err(format!("账号「{}」未登录", acc.alias));
++      }
++      let proxy_url = Self::resolve_account_effective_proxy(&locked.store, &acc)?;
++      let timezone = acc.timezone.clone().or_else(|| {
++        acc.proxy_pool_id.as_deref().and_then(|pid| {
++          locked
++            .store
++            .proxy_pools
++            .iter()
++            .find(|p| p.id == pid)
++            .and_then(|p| p.timezone.clone())
++        })
++      });
++      let user_media = if attachments.is_empty() {
++        Vec::new()
++      } else {
++        Self::cache_user_upload_attachments(&locked.app_data_dir, &attachments)?
++      };
++      let now = now_ms();
++      let user_msg_id = Uuid::new_v4().hyphenated().to_string();
++      let assistant_msg_id = Uuid::new_v4().hyphenated().to_string();
++      let user_msg = GroupChatMessage {
++        id: user_msg_id.clone(),
++        role: "user".to_string(),
++        sender: None,
++        sender_name: "magpie".to_string(),
++        content: content.clone(),
++        created_at_ms: now,
++        status: GroupReplyStatus::Done,
++        targets: vec![key.clone()],
++        error: None,
++        stage_label: None,
++        hop_depth: 0,
++        auto_routed_channel: None,
++        media: user_media,
++        pending_approval: None,
++        remote_id: None,
++        note_actions: Vec::new(),
++        reply_to_id: None,
++        task: None,
++      };
++      let assistant_msg = GroupChatMessage {
++        id: assistant_msg_id.clone(),
++        role: "assistant".to_string(),
++        sender: Some(key.clone()),
++        sender_name: acc.alias.clone(),
++        content: String::new(),
++        created_at_ms: now.saturating_add(1),
++        status: GroupReplyStatus::Sending,
++        targets: Vec::new(),
++        error: None,
++        stage_label: Some("思考中…".to_string()),
++        hop_depth: 0,
++        auto_routed_channel: None,
++        media: Vec::new(),
++        pending_approval: None,
++        remote_id: None,
++        note_actions: Vec::new(),
++        reply_to_id: None,
++        task: None,
++      };
++
++      let chat = locked
++        .store
++        .cue_direct_chats
++        .iter_mut()
++        .find(|c| {
++          c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &ProviderId::muse()
++            && c.account_uuid == uuid
++        })
++        .ok_or_else(|| "未找到对应的直聊记录".to_string())?;
++      // magpie-muse 可能是当前话题，也可能在 archived 里；两种都支持。
++      let (bound_thread, last_remote_event_id, context_prompt) =
++        if chat.active_topic_id.as_deref() == Some(crate::storage::MAGPIE_TOPIC_ID) {
++          let ctx = Self::build_muse_direct_prompt(&chat.messages, &content);
++          chat.messages.push(user_msg);
++          chat.messages.push(assistant_msg);
++          (chat.thread_url.clone(), chat.last_remote_event_id.clone(), ctx)
++        } else {
++          let topic = chat
++            .archived_topics
++            .iter_mut()
++            .find(|t| t.id == crate::storage::MAGPIE_TOPIC_ID)
++            .ok_or_else(|| "magpie-muse 旁聊不存在".to_string())?;
++          let ctx = Self::build_muse_direct_prompt(&topic.messages, &content);
++          topic.messages.push(user_msg);
++          topic.messages.push(assistant_msg);
++          topic.updated_at_ms = now;
++          (
++            topic.thread_url.clone(),
++            topic.last_remote_event_id.clone(),
++            ctx,
++          )
++        };
++      locked.persist_metadata()?;
++      self.mark_store_dirty();
++      let snap = Self::snapshot_from_locked(&locked);
++      (
++        proxy_url,
++        timezone,
++        bound_thread,
++        last_remote_event_id,
++        context_prompt,
++        user_msg_id,
++        assistant_msg_id,
++        snap,
++      )
++    };
++    self.emit_snapshot(app, &snap);
++    self.dispatch_direct_turn(
++      app,
++      key.clone(),
++      proxy_url,
++      timezone,
++      None,
++      content,
++      attachments,
++      bound_thread,
++      last_remote_event_id,
++      context_prompt,
++      Some(user_msg_id),
++      assistant_msg_id.clone(),
++      true,
++    );
++
++    // 等待回复落定（Done / Error / NeedsAuth），超时如实报错给调度器换号。
++    let deadline = tokio::time::Instant::now() + timeout;
++    loop {
++      {
++        let locked = self.inner.lock().await;
++        if let Some(chat) = locked.store.cue_direct_chats.iter().find(|c| {
++          c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &ProviderId::muse()
++            && c.account_uuid == uuid
++        }) {
++          let found = chat
++            .messages
++            .iter()
++            .find(|m| m.id == assistant_msg_id)
++            .map(|m| (m.clone(), chat.thread_url.clone()))
++            .or_else(|| {
++              chat.archived_topics.iter().find_map(|t| {
++                t.messages
++                  .iter()
++                  .find(|m| m.id == assistant_msg_id)
++                  .map(|m| (m.clone(), t.thread_url.clone()))
++              })
++            });
++          if let Some((msg, thread_url)) = found {
++            match msg.status {
++              GroupReplyStatus::Done => {
++                return Ok(MagpieTaskReply {
++                  text: msg.content.clone(),
++                  media: msg.media.clone(),
++                  thread_url,
++                });
++              }
++              GroupReplyStatus::Error | GroupReplyStatus::NeedsAuth => {
++                let reason = msg
++                  .error
++                  .clone()
++                  .filter(|s| !s.trim().is_empty())
++                  .unwrap_or_else(|| msg.content.clone());
++                return Err(if reason.trim().is_empty() {
++                  "账号回复失败".to_string()
++                } else {
++                  reason
++                });
++              }
++              _ => {}
++            }
++          }
++        }
++      }
++      if tokio::time::Instant::now() >= deadline {
++        // 超时先取消原任务，避免调度器换号后原账号还在同一旁聊里继续生成、
++        // 又被派新任务并发。取消信号与手动停止共用 direct_inflight_cancels。
++        if let Ok(mut map) = self.direct_inflight_cancels.lock() {
++          if let Some(tx) = map.remove(&(
++            ProviderId::muse(),
++            uuid.clone(),
++            assistant_msg_id.clone(),
++          )) {
++            let _ = tx.send(());
++          }
++        }
++        return Err(format!(
++          "等待账号回复超时（{} 秒）",
++          timeout.as_secs()
++        ));
++      }
++      tokio::time::sleep(std::time::Duration::from_secs(2)).await;
++    }
++  }
++
++  #[cfg(desktop)]
++  pub fn get_magpie_bridge_status(&self) -> crate::storage::MagpieBridgeStatus {
++    self.magpie_bridge.status()
++  }
++
++  #[cfg(desktop)]
++  pub async fn update_magpie_bridge(
++    self: &Arc<Self>,
++    app: &AppHandle,
++    enabled: bool,
++    port: u16,
++    regenerate_token: bool,
++  ) -> Result<(ManagerSnapshot, crate::storage::MagpieBridgeStatus), String> {
++    if port < 1024 {
++      return Err("端口号须在 1024 ~ 65535 之间".to_string());
++    }
++    let (next_cfg, snap) = {
++      let mut locked = self.inner.lock().await;
++      let mut cfg = load_magpie_own_config(&locked.app_data_dir)
++        .map(|c| c.bridge)
++        .unwrap_or_else(|| locked.store.settings.magpie_bridge.clone());
++      cfg.enabled = enabled;
++      cfg.port = port;
++      if regenerate_token || cfg.token.trim().is_empty() {
++        cfg.token = crate::browser_bridge::generate_bridge_token();
++      }
++      locked.store.settings.magpie_bridge = cfg.clone();
++      let mut own = load_magpie_own_config(&locked.app_data_dir).unwrap_or_default();
++      own.bridge = cfg.clone();
++      save_magpie_own_config(&locked.app_data_dir, &own);
++      locked.persist_metadata()?;
++      self.mark_store_dirty();
++      let snap = Self::snapshot_from_locked(&locked);
++      (cfg, snap)
++    };
++    self.emit_snapshot(app, &snap);
++    self
++      .magpie_bridge
++      .sync_with_config(Arc::clone(self), app.clone(), next_cfg)
++      .await;
++    Ok((snap, self.magpie_bridge.status()))
++  }
++
++  /// 勾选/取消账号加入 Magpie 号池，并设置单段秒数；加入时立即建旁聊。
++  pub async fn set_account_magpie_pool(
++    self: &Arc<Self>,
++    app: &AppHandle,
++    uuid: &str,
++    joined: bool,
++    max_video_seconds: Option<u32>,
++  ) -> Result<ManagerSnapshot, String> {
++    let uuid = normalize_uuid(uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
++    let snap = {
++      let mut locked = self.inner.lock().await;
++      let acc = locked
++        .store
++        .accounts
++        .iter_mut()
++        .find(|a| a.provider_id.is_muse() && a.uuid == uuid)
++        .ok_or_else(|| "未找到对应的 Muse 账号".to_string())?;
++      acc.magpie_pool = joined;
++      if let Some(secs) = max_video_seconds {
++        acc.max_video_seconds = if secs == 0 {
++          None
++        } else {
++          Some(secs.clamp(1, 3600))
++        };
++      }
++      let mut own = load_magpie_own_config(&locked.app_data_dir).unwrap_or_else(|| {
++        // 首次写独立文件时从镜像字段迁移已有勾选。
++        let mut seeded = MagpieOwnConfig::default();
++        seeded.bridge = locked.store.settings.magpie_bridge.clone();
++        for a in locked.store.accounts.iter().filter(|a| a.magpie_pool) {
++          seeded.accounts.insert(a.uuid.clone(), MagpieOwnAccount {
++            joined: true, max_video_seconds: a.max_video_seconds,
++          });
++        }
++        seeded
++      });
++      let secs = locked.store.accounts.iter()
++        .find(|a| a.uuid == uuid).and_then(|a| a.max_video_seconds);
++      own.accounts.insert(uuid.clone(), MagpieOwnAccount {
++        joined, max_video_seconds: secs,
++      });
++      save_magpie_own_config(&locked.app_data_dir, &own);
++      locked.persist_metadata()?;
++      self.mark_store_dirty();
++      Self::snapshot_from_locked(&locked)
++    };
++    self.emit_snapshot(app, &snap);
++    if joined {
++      self.ensure_magpie_topic(app, &uuid).await?;
++    }
++    Ok(snap)
++  }
++}
+diff --git a/src-tauri/src/session_manager/mod.rs b/src-tauri/src/session_manager/mod.rs
+index 1480a74..7a0f03f 100644
+--- a/src-tauri/src/session_manager/mod.rs
++++ b/src-tauri/src/session_manager/mod.rs
+@@ -57,6 +57,8 @@ const GROUP_MAX_CONCURRENT_WORKERS: usize = 6;
+ const MAX_CONCURRENT_PREWARMS: usize = 3;
+ 
+ 
++pub use magpie::{load_magpie_own_config, write_magpie_pairing, MagpieOwnConfig as MagpieOwnConfigForTest, MagpiePoolAccount, MagpiePoolGroup, MagpieTaskReply};
++
+ mod webview_scripts;
+ use webview_scripts::*;
+ 
+@@ -67,6 +69,7 @@ mod cloud_sync;
+ mod direct_chat;
+ mod group_chat;
+ mod group_execution;
++mod magpie;
+ mod media_cache;
+ mod notes_desktop_tools;
+ mod webview_lifecycle;
+@@ -935,6 +938,8 @@ pub struct SessionManager {
+   #[cfg(desktop)]
+   local_mcp: Arc<crate::mcp_bridge::LocalMcpServerRuntime>,
+   #[cfg(desktop)]
++  magpie_bridge: Arc<crate::magpie_bridge::MagpieBridgeRuntime>,
++  #[cfg(desktop)]
+   im_channels: Arc<crate::im_channel::ImChannelRuntime>,
+   self_hosted_rt: Arc<crate::self_hosted_sync::SelfHostedRealtimeRuntime>,
+   inner: Mutex<InnerState>,
+@@ -987,6 +992,12 @@ impl SessionManager {
+     let local_mcp =
+       crate::mcp_bridge::LocalMcpServerRuntime::new(loaded.store.settings.local_mcp.clone());
+     #[cfg(desktop)]
++    let magpie_bridge = crate::magpie_bridge::MagpieBridgeRuntime::new(
++      load_magpie_own_config(&app_data_dir)
++        .map(|c| c.bridge)
++        .unwrap_or_else(|| loaded.store.settings.magpie_bridge.clone()),
++    );
++    #[cfg(desktop)]
+     let im_channels = crate::im_channel::ImChannelRuntime::new();
+     let self_hosted_rt = crate::self_hosted_sync::SelfHostedRealtimeRuntime::new();
+ 
+@@ -1037,6 +1048,8 @@ impl SessionManager {
+       #[cfg(desktop)]
+       local_mcp,
+       #[cfg(desktop)]
++      magpie_bridge,
++      #[cfg(desktop)]
+       im_channels,
+       self_hosted_rt,
+       inner: Mutex::new(InnerState {
+@@ -2303,6 +2316,20 @@ impl SessionManager {
+             .await;
+         }
+       }
++      {
++        let magpie_cfg = {
++          let locked = self.inner.lock().await;
++          load_magpie_own_config(&locked.app_data_dir)
++            .map(|c| c.bridge)
++            .unwrap_or_else(|| locked.store.settings.magpie_bridge.clone())
++        };
++        if magpie_cfg.enabled {
++          self
++            .magpie_bridge
++            .sync_with_config(Arc::clone(self), app.clone(), magpie_cfg)
++            .await;
++        }
++      }
+       {
+         let im_cfgs = {
+           let locked = self.inner.lock().await;
+diff --git a/src-tauri/src/session_manager/tests.rs b/src-tauri/src/session_manager/tests.rs
+index bbe8115..e069900 100644
+--- a/src-tauri/src/session_manager/tests.rs
++++ b/src-tauri/src/session_manager/tests.rs
+@@ -25,6 +25,8 @@
+       lightweight_chat: false,
+       cue_agents: Vec::new(),
+       active_cue_agent_uid: None,
++      magpie_pool: false,
++      max_video_seconds: None,
+     }
+   }
+ 
+diff --git a/src-tauri/src/storage.rs b/src-tauri/src/storage.rs
+index 7a78a46..ee13a7b 100644
+--- a/src-tauri/src/storage.rs
++++ b/src-tauri/src/storage.rs
+@@ -458,6 +458,10 @@ pub fn default_local_mcp_port() -> u16 {
+   19732
+ }
+ 
++pub fn default_magpie_bridge_port() -> u16 {
++  19733
++}
++
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+ #[serde(rename_all = "snake_case")]
+ pub enum McpTransportKind {
+@@ -519,6 +523,47 @@ pub struct LocalMcpStatus {
+   pub last_error: Option<String>,
+ }
+ 
++/// Magpie 桥：把本机叠号的 Muse 号池以 OpenAI 视频接口暴露给 magpie 插件。
++/// 只绑 127.0.0.1，默认关闭；token 由用户填进 magpie 插件登录的 key 栏。
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub struct MagpieBridgeConfig {
++  #[serde(default)]
++  pub enabled: bool,
++  #[serde(default = "default_magpie_bridge_port")]
++  pub port: u16,
++  #[serde(default)]
++  pub token: String,
++}
++
++impl Default for MagpieBridgeConfig {
++  fn default() -> Self {
++    Self {
++      enabled: false,
++      port: default_magpie_bridge_port(),
++      token: String::new(),
++    }
++  }
++}
++
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub struct MagpieBridgeStatus {
++  pub supported: bool,
++  pub enabled: bool,
++  pub running: bool,
++  pub port: u16,
++  pub token: String,
++  pub endpoint: String,
++  pub pool_accounts: usize,
++  #[serde(default)]
++  pub bridge_version: String,
++  #[serde(default)]
++  pub app_version: String,
++  #[serde(default, skip_serializing_if = "Option::is_none")]
++  pub last_error: Option<String>,
++}
++
+ #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+ #[serde(rename_all = "camelCase")]
+ pub struct McpDiscoveredToolInfo {
+@@ -588,6 +633,8 @@ pub struct AppSettings {
+   pub mcp_servers: Vec<McpServerConfig>,
+   #[serde(default)]
+   pub local_mcp: LocalMcpServerConfig,
++  #[serde(default)]
++  pub magpie_bridge: MagpieBridgeConfig,
+   #[serde(default, skip_serializing_if = "Vec::is_empty")]
+   pub provider_order: Vec<String>,
+ }
+@@ -620,6 +667,7 @@ impl Default for AppSettings {
+       im_channels: Vec::new(),
+       mcp_servers: Vec::new(),
+       local_mcp: LocalMcpServerConfig::default(),
++      magpie_bridge: MagpieBridgeConfig::default(),
+       provider_order: Vec::new(),
+     }
+   }
+@@ -769,6 +817,12 @@ pub struct AccountRecord {
+   pub cue_agents: Vec<CueAgentProfile>,
+   #[serde(default, skip_serializing_if = "Option::is_none")]
+   pub active_cue_agent_uid: Option<String>,
++  /// 用户逐个勾选加入 Magpie 号池（硬边界，默认关）。
++  #[serde(default)]
++  pub magpie_pool: bool,
++  /// 该账号单段视频时长上限（秒），None 表示用桥默认值 30。
++  #[serde(default, skip_serializing_if = "Option::is_none")]
++  pub max_video_seconds: Option<u32>,
+ }
+ 
+ #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+@@ -1176,6 +1230,25 @@ pub struct NoteRecord {
+   pub updated_at_ms: u64,
+ }
+ 
++/// Magpie 号池旁聊的固定 topic id/title，archive 截断时豁免。
++pub const MAGPIE_TOPIC_ID: &str = "magpie-muse";
++
++/// archived_topics 上限 30，但 magpie-muse 旁聊永不被挤掉（thread_url 丢失
++/// 会让号池上下文断裂）。
++pub fn truncate_archived_topics(topics: &mut Vec<DirectChatTopic>) {
++  if topics.len() <= 30 {
++    return;
++  }
++  let pinned: Vec<DirectChatTopic> = topics
++    .iter()
++    .filter(|t| t.id == MAGPIE_TOPIC_ID)
++    .cloned()
++    .collect();
++  topics.retain(|t| t.id != MAGPIE_TOPIC_ID);
++  topics.truncate(30usize.saturating_sub(pinned.len()));
++  topics.extend(pinned);
++}
++
+ #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+ #[serde(rename_all = "camelCase")]
+ pub struct DirectChatTopic {
+@@ -1688,6 +1761,17 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
+         .map(str::trim)
+         .filter(|s| !s.is_empty())
+         .map(ToString::to_string);
++      let magpie_pool = item_obj
++        .get("magpiePool")
++        .or_else(|| item_obj.get("magpie_pool"))
++        .and_then(|v| v.as_bool())
++        .unwrap_or(false);
++      let max_video_seconds = item_obj
++        .get("maxVideoSeconds")
++        .or_else(|| item_obj.get("max_video_seconds"))
++        .and_then(|v| v.as_u64())
++        .filter(|n| *n > 0 && *n <= 3600)
++        .map(|n| n as u32);
+       let auth_updated_at_ms = item_obj
+         .get("authUpdatedAtMs")
+         .or_else(|| item_obj.get("auth_updated_at_ms"))
+@@ -1717,6 +1801,8 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
+         lightweight_chat,
+         cue_agents,
+         active_cue_agent_uid,
++        magpie_pool,
++        max_video_seconds,
+       });
+     }
+   }
+@@ -2135,6 +2221,18 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
+         settings.local_mcp = parsed_lm;
+       }
+     }
++    if let Some(mb_val) = settings_obj
++      .get("magpieBridge")
++      .or_else(|| settings_obj.get("magpie_bridge"))
++    {
++      if let Ok(mut parsed_mb) = serde_json::from_value::<MagpieBridgeConfig>(mb_val.clone()) {
++        if parsed_mb.port < 1024 {
++          parsed_mb.port = default_magpie_bridge_port();
++        }
++        parsed_mb.token = parsed_mb.token.trim().to_string();
++        settings.magpie_bridge = parsed_mb;
++      }
++    }
+     if let Some(im_arr) = settings_obj
+       .get("imChannels")
+       .or_else(|| settings_obj.get("im_channels"))
+@@ -2829,7 +2927,7 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
+       }
+     }
+     if chat.archived_topics.len() > 30 {
+-      chat.archived_topics.truncate(30);
++      truncate_archived_topics(&mut chat.archived_topics);
+       dirty = true;
+     }
+   }
+diff --git a/src-tauri/src/sync_bundle.rs b/src-tauri/src/sync_bundle.rs
+index 4dab411..060a941 100644
+--- a/src-tauri/src/sync_bundle.rs
++++ b/src-tauri/src/sync_bundle.rs
+@@ -2391,6 +2391,8 @@ mod tests {
+         lightweight_chat: false,
+         cue_agents: Vec::new(),
+         active_cue_agent_uid: None,
++        magpie_pool: false,
++        max_video_seconds: None,
+       }],
+       account_cookies: cookies,
+       dot_oauth_credentials: BTreeMap::new(),
+diff --git a/src-tauri/tauri.desktop.conf.json b/src-tauri/tauri.desktop.conf.json
+index 7e04961..1acdfbc 100644
+--- a/src-tauri/tauri.desktop.conf.json
++++ b/src-tauri/tauri.desktop.conf.json
+@@ -1,5 +1,5 @@
+ {
+   "bundle": {
+-    "externalBin": ["binaries/sing-box"]
++    "externalBin": ["binaries/sing-box", "binaries/ffmpeg"]
+   }
+ }
+diff --git a/src-tauri/tauri.magpie-portable.conf.json b/src-tauri/tauri.magpie-portable.conf.json
+new file mode 100644
+index 0000000..fa065d1
+--- /dev/null
++++ b/src-tauri/tauri.magpie-portable.conf.json
+@@ -0,0 +1,8 @@
++{
++  "productName": "叠号-Magpie桥版",
++  "identifier": "com.ldjx.accountmanager",
++  "bundle": {
++    "active": false,
++    "externalBin": ["binaries/sing-box", "binaries/ffmpeg"]
++  }
++}
+diff --git a/src/main.ts b/src/main.ts
+index bac7d3b..b4042db 100644
+--- a/src/main.ts
++++ b/src/main.ts
+@@ -79,6 +79,7 @@ import type {
+   NotificationClickTarget,
+   PromptTemplate,
+   LocalMcpStatus,
++  MagpieBridgeStatus,
+   McpServerConfig,
+   McpToolTestResult,
+   McpTransportKind,
+@@ -303,6 +304,9 @@ type ModalMode =
+       localMcpEnabledDraft: boolean;
+       localMcpPortDraft: number;
+       localMcpStatus?: LocalMcpStatus | null;
++      magpieEnabledDraft: boolean;
++      magpiePortDraft: number;
++      magpieStatus?: MagpieBridgeStatus | null;
+       mcpNameDraft: string;
+       mcpTransportDraft: McpTransportKind;
+       mcpCommandDraft: string;
+@@ -8016,7 +8020,71 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
+             })
+             .join("");
+ 
++    const magpieSt = bModal.magpieStatus;
++    const magpieAccounts = state.accounts.filter((a) => a.providerId === "muse");
++    const magpieAccountRows = magpieAccounts.length === 0
++      ? `<div class="group-picker-empty">${tHtml("暂无 Muse 账号，先登录账号再加入号池。")}</div>`
++      : magpieAccounts.map((acc) => `
++          <div class="ext-agent-card mcp-server-row">
++            <div class="ext-agent-main"><div class="ext-agent-meta">
++              <div class="ext-agent-name">${escapeHtml(acc.alias)}</div>
++              <div class="ext-agent-desc">${acc.authState === "authenticated" ? tHtml("已登录") : tHtml("未登录")}${acc.quotaPercent != null ? ` · ${tHtml("额度已用")} ${acc.quotaPercent}%` : ""}</div>
++            </div></div>
++            <div class="ext-agent-actions">
++              <label class="mcp-toggle-label">
++                <input type="checkbox" class="setting-checkbox" data-magpie-pool-uuid="${escapeHtml(acc.uuid)}" ${acc.magpiePool ? "checked" : ""} ${saving ? "disabled" : ""} />
++                <span>${tHtml("加入 Magpie 号池")}</span>
++              </label>
++              <input class="modal-input" style="width:86px" type="number" min="1" max="3600" data-magpie-secs-uuid="${escapeHtml(acc.uuid)}" value="${acc.maxVideoSeconds ?? 30}" title="${tHtml("单段视频秒数上限")}" ${saving ? "disabled" : ""} />
++            </div>
++          </div>`).join("");
++    const magpieSectionHtml = `
++      <div class="mcp-section-box">
++        <div class="mcp-section-head">
++          <span class="mcp-section-title">${tHtml("Magpie 桥（Muse 号池 → magpie 视频模型）")}</span>
++          <span class="cu-perm-pill ${magpieSt?.running ? "ok" : "warn"}">${magpieSt?.running ? tHtml("运行中") : tHtml("未启动")}</span>
++        </div>
++        <label class="modal-check-row">
++          <input id="magpie-bridge-enabled" class="setting-checkbox" type="checkbox" ${bModal.magpieEnabledDraft ? "checked" : ""} ${saving ? "disabled" : ""} />
++          <span>${tHtml("开启 Magpie 桥（仅监听 127.0.0.1；加入号池的账号会自动生成 magpie-muse 旁聊，任务由 magpie 的 agent 自动分配）")}</span>
++        </label>
++        <div class="modal-hint">${tHtml("请确认这种号池用法符合 Muse 服务条款，账号有被限制的风险；建议只用小号加入，不要把主账号放进号池。")}</div>
++        <div class="modal-hint">${tHtml("便携桥版与原版共用同一份账号数据，但单实例限制下不能同时运行：先关掉原版再开桥版（反之亦然），否则新开的窗口会转到已运行的那个。桥端口默认 19733，与原版不冲突；若提示绑定失败，改一个端口再保存。")}</div>
++        <div class="modal-hint">${tHtml("连接 Magpie：桥开启后插件会自动读取配对文件，不用复制密钥。只需在 magpie 里装插件并登录选账号。")}</div>
++        <div class="cu-field">
++          <label class="modal-desc">${tHtml("插件安装与登录命令（在插件文件夹所在目录执行）")}</label>
++          <input class="modal-input" readonly value="magpie plugin add ./magpie-muse-video-pool && magpie plugin login muse-video-pool" />
++        </div>
++        <div class="mcp-btn-row">
++          <button id="magpie-copy-cmd-btn" class="mini-btn" type="button">${tHtml("复制插件安装命令")}</button>
++          <span class="modal-hint">${escapeHtml(magpieSt?.running ? t("桥运行中") : t("桥未启动"))} · ${tHtml("已加入账号")} ${magpieSt?.poolAccounts ?? magpieAccounts.filter((a) => a.magpiePool).length} · ${tHtml("桥版本")} ${escapeHtml(magpieSt?.bridgeVersion || "-")} · ${tHtml("叠号版本")} ${escapeHtml(magpieSt?.appVersion || "-")}</span>
++        </div>
++        <div class="cu-grid-row">
++          <div class="cu-field cu-field-sm">
++            <label class="modal-desc" for="magpie-bridge-port">${tHtml("监听端口")}</label>
++            <input id="magpie-bridge-port" class="modal-input" type="number" min="1024" max="65535" value="${bModal.magpiePortDraft}" ${saving ? "disabled" : ""} />
++          </div>
++          <div class="cu-field">
++            <label class="modal-desc">${tHtml("服务地址（magpie 插件会自动识别，一般不用填）")}</label>
++            <input class="modal-input" readonly value="${escapeHtml(magpieSt?.endpoint || `http://127.0.0.1:${bModal.magpiePortDraft}/v1`)}" />
++          </div>
++        </div>
++        <div class="cu-field">
++          <label class="modal-desc">${tHtml("桥密钥（插件会自动读取配对文件，一般不用复制；手动填写时用这个）")}</label>
++          <input class="modal-input" readonly value="${escapeHtml(magpieSt?.token || "")}" />
++        </div>
++        <div class="mcp-btn-row">
++          <button id="magpie-bridge-save-btn" class="mini-btn primary" type="button" ${saving ? "disabled" : ""}>${tHtml("保存 Magpie 桥")}</button>
++          <button id="magpie-bridge-regen-btn" class="mini-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("重置密钥")}</button>
++          <button id="magpie-bridge-copy-token-btn" class="mini-btn" type="button">${tHtml("复制密钥")}</button>
++        </div>
++        ${magpieSt?.lastError ? `<div class="mcp-test-err">${escapeHtml(magpieSt.lastError)}</div>` : ""}
++        <div class="mcp-section-title">${tHtml("号池账号（逐个勾选，右侧为单段视频秒数上限）")}</div>
++        ${magpieAccountRows}
++      </div>
++    `;
+     const mcpTabHtml = `
++      ${magpieSectionHtml}
+       <div class="mcp-section-box">
+         <div class="mcp-section-head">
+           <span class="mcp-section-title">${tHtml("本地 MCP Server（开放叠号能力给 Claude Code / Codex）")}</span>
+@@ -11598,6 +11666,7 @@ async function openGroupKnowledgeModal(
+ async function openBrainModal(initialTab: "model" | "computer" | "mcp" = "model"): Promise<void> {
+   const cu = snapshot?.settings.computerUse;
+   const lm = snapshot?.settings.localMcp;
++  const mb = snapshot?.settings.magpieBridge;
+   const isDesktop = !isMobilePlatform(snapshot?.platform);
+   const brain = snapshot
+     ? getConfiguredLocalBrainAgent(snapshot)
+@@ -11629,6 +11698,9 @@ async function openBrainModal(initialTab: "model" | "computer" | "mcp" = "model"
+     localMcpEnabledDraft: Boolean(lm?.enabled),
+     localMcpPortDraft: lm?.port ?? 19732,
+     localMcpStatus: null,
++    magpieEnabledDraft: Boolean(mb?.enabled),
++    magpiePortDraft: mb?.port ?? 19733,
++    magpieStatus: null,
+     mcpNameDraft: "",
+     mcpTransportDraft: "stdio",
+     mcpCommandDraft: "",
+@@ -11640,15 +11712,19 @@ async function openBrainModal(initialTab: "model" | "computer" | "mcp" = "model"
+   await setModal(targetModal);
+   if (!isMobilePlatform(snapshot?.platform)) {
+     try {
+-      const [perms, mcpSt] = await Promise.all([
++      const [perms, mcpSt, magpieSt] = await Promise.all([
+         invoke<DesktopPermissionStatus>("check_desktop_control_permissions"),
+         invoke<LocalMcpStatus>("get_local_mcp_status"),
++        invoke<MagpieBridgeStatus>("get_magpie_bridge_status"),
+       ]);
+       if (modal === targetModal) {
+         targetModal.cuPerms = perms;
+         targetModal.localMcpStatus = mcpSt;
+         targetModal.localMcpEnabledDraft = mcpSt.enabled;
+         targetModal.localMcpPortDraft = mcpSt.port;
++        targetModal.magpieStatus = magpieSt;
++        targetModal.magpieEnabledDraft = magpieSt.enabled;
++        targetModal.magpiePortDraft = magpieSt.port;
+         rerenderPreservingScroll();
+       }
+     } catch {}
+@@ -20550,6 +20626,89 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
+     showInlineNotice(t("已复制 MCP 配置 JSON"));
+   });
+ 
++  document.querySelector<HTMLInputElement>("#magpie-bridge-enabled")?.addEventListener("change", (ev) => {
++    if (modal.kind !== "brain") return;
++    modal.magpieEnabledDraft = (ev.currentTarget as HTMLInputElement).checked;
++  });
++  document.querySelector<HTMLInputElement>("#magpie-bridge-port")?.addEventListener("input", (ev) => {
++    if (modal.kind !== "brain") return;
++    const val = Number((ev.currentTarget as HTMLInputElement).value);
++    if (Number.isFinite(val)) modal.magpiePortDraft = Math.round(val);
++  });
++  const saveMagpieBridge = async (regenerateToken: boolean) => {
++    const cur = modal;
++    if (cur.kind !== "brain" || cur.saving) return;
++    cur.saving = true;
++    cur.error = undefined;
++    rerenderPreservingScroll();
++    try {
++      const st = await invoke<MagpieBridgeStatus>("update_magpie_bridge", {
++        enabled: cur.magpieEnabledDraft,
++        port: Math.max(1024, Math.min(65535, cur.magpiePortDraft || 19733)),
++        regenerateToken,
++      });
++      if (modal === cur) {
++        cur.magpieStatus = st;
++        cur.magpieEnabledDraft = st.enabled;
++        cur.magpiePortDraft = st.port;
++        showInlineNotice(regenerateToken ? t("Magpie 桥密钥已重置") : t("Magpie 桥配置已保存"));
++      }
++    } catch (err) {
++      if (modal === cur) cur.error = String(err);
++    } finally {
++      cur.saving = false;
++      if (modal === cur) rerenderPreservingScroll();
++    }
++  };
++  document.querySelector("#magpie-bridge-save-btn")?.addEventListener("click", () => {
++    void saveMagpieBridge(false);
++  });
++  document.querySelector("#magpie-bridge-regen-btn")?.addEventListener("click", () => {
++    void saveMagpieBridge(true);
++  });
++  document.querySelector("#magpie-copy-cmd-btn")?.addEventListener("click", (ev) => {
++    void copyTextWithFlash("magpie plugin add ./magpie-muse-video-pool && magpie plugin login muse-video-pool", ev.currentTarget as HTMLButtonElement);
++    showInlineNotice(t("已复制插件安装命令"));
++  });
++  document.querySelector("#magpie-bridge-copy-token-btn")?.addEventListener("click", (ev) => {
++    if (modal.kind !== "brain") return;
++    void copyTextWithFlash(modal.magpieStatus?.token || "", ev.currentTarget as HTMLButtonElement);
++    showInlineNotice(t("已复制 Magpie 桥密钥"));
++  });
++  const applyMagpiePool = async (uuid: string, joined: boolean, secs: number) => {
++    const cur = modal;
++    if (cur.kind !== "brain" || cur.saving) return;
++    cur.saving = true;
++    cur.error = undefined;
++    try {
++      await invoke("set_account_magpie_pool", {
++        uuid,
++        joined,
++        maxVideoSeconds: Math.max(1, Math.min(3600, Math.round(secs) || 30)),
++      });
++      showInlineNotice(joined ? t("已加入 Magpie 号池，magpie-muse 旁聊已生成") : t("已移出 Magpie 号池"));
++    } catch (err) {
++      if (modal === cur) cur.error = String(err);
++    } finally {
++      cur.saving = false;
++      if (modal === cur) rerenderPreservingScroll();
++    }
++  };
++  document.querySelectorAll<HTMLInputElement>("[data-magpie-pool-uuid]").forEach((input) => {
++    input.addEventListener("change", () => {
++      const uuid = input.dataset.magpiePoolUuid || "";
++      const secsInput = document.querySelector<HTMLInputElement>(`[data-magpie-secs-uuid="${uuid}"]`);
++      void applyMagpiePool(uuid, input.checked, Number(secsInput?.value ?? 30));
++    });
++  });
++  document.querySelectorAll<HTMLInputElement>("[data-magpie-secs-uuid]").forEach((input) => {
++    input.addEventListener("change", () => {
++      const uuid = input.dataset.magpieSecsUuid || "";
++      const poolInput = document.querySelector<HTMLInputElement>(`[data-magpie-pool-uuid="${uuid}"]`);
++      void applyMagpiePool(uuid, Boolean(poolInput?.checked), Number(input.value));
++    });
++  });
++
+   document.querySelectorAll<HTMLButtonElement>("[data-mcp-preset]").forEach((btn) => {
+     btn.addEventListener("click", () => {
+       if (modal.kind !== "brain" || modal.saving) return;
+diff --git a/src/types.ts b/src/types.ts
+index ccb6acf..0346f7b 100644
+--- a/src/types.ts
++++ b/src/types.ts
+@@ -253,6 +253,25 @@ export interface LocalMcpStatus {
+   lastError?: string | null;
+ }
+ 
++export interface MagpieBridgeConfig {
++  enabled: boolean;
++  port: number;
++  token: string;
++}
++
++export interface MagpieBridgeStatus {
++  supported: boolean;
++  enabled: boolean;
++  running: boolean;
++  port: number;
++  token: string;
++  endpoint: string;
++  poolAccounts: number;
++  bridgeVersion?: string;
++  appVersion?: string;
++  lastError?: string | null;
++}
++
+ export interface McpDiscoveredToolInfo {
+   name: string;
+   description: string;
+@@ -290,6 +309,7 @@ export interface AppSettings {
+   imChannels?: ImChannelConfig[];
+   mcpServers?: McpServerConfig[];
+   localMcp?: LocalMcpServerConfig;
++  magpieBridge?: MagpieBridgeConfig;
+   providerOrder?: string[];
+ }
+ 
+@@ -395,6 +415,8 @@ export interface AccountRecord {
+   lightweightChat?: boolean;
+   cueAgents?: CueAgentProfile[];
+   activeCueAgentUid?: string | null;
++  magpiePool?: boolean;
++  maxVideoSeconds?: number | null;
+ }
+ 
+ export interface ConflictItem {
