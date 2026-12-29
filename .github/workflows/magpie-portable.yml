@@ -26,7 +26,8 @@ jobs:
         run: |
           git clone --depth 1 https://github.com/ldjx7/multi-agent-account-manager.git upstream-assets
           foreach ($d in @("src-tauri/icons","public","browser-extension/icons")) {
-            if (Test-Path "upstream-assets/$d") { Copy-Item -Recurse -Force "upstream-assets/$d/*" "$d/" }
+            New-Item -ItemType Directory -Force -Path $d | Out-Null;
+          if (Test-Path "upstream-assets/$d") { Copy-Item -Recurse -Force "upstream-assets/$d/*" "$d/" }
           }
       - uses: dtolnay/rust-toolchain@stable
         with:
