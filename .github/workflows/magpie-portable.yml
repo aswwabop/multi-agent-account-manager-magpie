@@ -47,7 +47,7 @@ jobs:
         run: |
           $rel = "src-tauri/target/x86_64-pc-windows-msvc/release"
           New-Item -ItemType Directory magpie-bridge-payload | Out-Null
-          Copy-Item "$rel/叠号-Magpie桥版.exe" "magpie-bridge-payload/叠号-Magpie桥版.exe"
+          $exe = Get-ChildItem -Path $rel -Filter *.exe -File | Where-Object { $_.Name -notlike "sing-box*" -and $_.Name -notlike "ffmpeg*" } | Sort-Object Length -Descending | Select-Object -First 1; if (-not $exe) { throw "No main .exe found in $rel" }; Write-Host "Packing main exe: $($exe.Name) ($($exe.Length) bytes)"; Copy-Item $exe.FullName "magpie-bridge-payload/叠号-Magpie桥版.exe"
           foreach ($sidecar in @("sing-box.exe", "ffmpeg.exe")) {
             if (Test-Path "$rel/$sidecar") { Copy-Item "$rel/$sidecar" "magpie-bridge-payload/$sidecar" }
           }
