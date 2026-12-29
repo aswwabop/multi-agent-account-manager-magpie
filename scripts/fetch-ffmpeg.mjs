@@ -1,7 +1,7 @@
 // Fetch a static ffmpeg sidecar into src-tauri/binaries/ (same pattern as
 // fetch-sing-box.mjs) so the installer / portable build ships ffmpeg and the
 // user never installs anything. Windows: gyan.dev essentials build.
-// macOS: osxexperts static builds. Usage: node scripts/fetch-ffmpeg.mjs [--targets a,b]
+// macOS: @ffmpeg-installer npm packages (registry.npmjs.org, reliable CDN). Usage: node scripts/fetch-ffmpeg.mjs [--targets a,b]
 import { chmodSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, writeFileSync, copyFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { join, resolve } from "node:path";
@@ -13,12 +13,12 @@ const TARGET_ASSETS = {
     outName: "ffmpeg-x86_64-pc-windows-msvc.exe",
   },
   "aarch64-apple-darwin": {
-    url: "https://www.osxexperts.net/ffmpeg711arm.zip",
+    url: "https://registry.npmjs.org/@ffmpeg-installer/darwin-arm64/-/darwin-arm64-4.1.5.tgz",
     binName: "ffmpeg",
     outName: "ffmpeg-aarch64-apple-darwin",
   },
   "x86_64-apple-darwin": {
-    url: "https://www.osxexperts.net/ffmpeg71intel.zip",
+    url: "https://registry.npmjs.org/@ffmpeg-installer/darwin-x64/-/darwin-x64-4.1.0.tgz",
     binName: "ffmpeg",
     outName: "ffmpeg-x86_64-apple-darwin",
   },
@@ -58,13 +58,15 @@ async function fetchForTarget(target, binDir) {
   const tmpDir = join(binDir, `.tmp-ffmpeg-${target}`);
   rmSync(tmpDir, { recursive: true, force: true });
   mkdirSync(tmpDir, { recursive: true });
-  const archivePath = join(tmpDir, "ffmpeg.zip");
+  const archivePath = join(tmpDir, spec.url.endsWith(".tgz") ? "ffmpeg.tgz" : "ffmpeg.zip");
   writeFileSync(archivePath, bytes);
   try {
     if (process.platform === "win32") {
       execFileSync("powershell", ["-NoProfile", "-Command",
         `Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory('${archivePath.replaceAll("'", "''")}', '${tmpDir.replaceAll("'", "''")}')`],
         { stdio: "inherit" });
+    } else if (archivePath.endsWith(".tgz")) {
+      execFileSync("tar", ["-xzf", archivePath, "-C", tmpDir], { stdio: "inherit" });
     } else {
       execFileSync("unzip", ["-oq", archivePath, "-d", tmpDir], { stdio: "inherit" });
     }
