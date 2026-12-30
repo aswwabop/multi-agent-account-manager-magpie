@@ -17,7 +17,19 @@ if [ -d "$ROOT_DIR/src-tauri/icons/ios" ] && [ -d "$ROOT_DIR/src-tauri/gen/apple
   cp -f "$ROOT_DIR/src-tauri/icons/ios/"*.png "$ROOT_DIR/src-tauri/gen/apple/Assets.xcassets/AppIcon.appiconset/"
 fi
 
-cargo build --manifest-path src-tauri/Cargo.toml --target aarch64-apple-ios --release --lib --features tauri/custom-protocol
+IOS_FEATURES="tauri/custom-protocol"
+if [ -f "src-tauri/src/extensions_local/mod.rs" ]; then
+  IOS_FEATURES="tauri/custom-protocol,pro-plugins"
+  IOS_SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
+  export BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios="--sysroot=${IOS_SDK_PATH} -target arm64-apple-ios16.0"
+  if [ -z "${LIBCLANG_PATH:-}" ]; then
+    XCODE_TOOLCHAIN_LIB="$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib"
+    if [ -d "$XCODE_TOOLCHAIN_LIB" ]; then
+      export LIBCLANG_PATH="$XCODE_TOOLCHAIN_LIB"
+    fi
+  fi
+fi
+cargo build --manifest-path src-tauri/Cargo.toml --target aarch64-apple-ios --release --lib --features "$IOS_FEATURES"
 
 LIB_SRC="$ROOT_DIR/src-tauri/target/aarch64-apple-ios/release/libmulti_agent_account_manager_lib.a"
 LIB_DST_DIR="$ROOT_DIR/src-tauri/gen/apple/Externals/arm64/release"
@@ -58,7 +70,7 @@ if "- sdk: AVFoundation.framework" not in text:
     anchor = "      - sdk: Network.framework\n"
     if anchor in text:
         text = text.replace(anchor, anchor + "      - sdk: AVFoundation.framework\n", 1)
-for sdk_dep in ("CoreFoundation.framework", "SystemConfiguration.framework", "libresolv.tbd"):
+for sdk_dep in ("CoreFoundation.framework", "SystemConfiguration.framework", "libresolv.tbd", "Photos.framework", "Security.framework"):
     dep_line = f"- sdk: {sdk_dep}"
     if dep_line not in text:
         anchor = "      - sdk: AVFoundation.framework\n"
@@ -70,6 +82,18 @@ if "        CFBundleDisplayName:" not in text:
     text = text.replace(
         "        LSRequiresIPhoneOS: true\n",
         "        CFBundleDisplayName: 叠号\n        LSRequiresIPhoneOS: true\n",
+        1,
+    )
+if "        CFBundleDevelopmentRegion:" not in text:
+    text = text.replace(
+        "        LSRequiresIPhoneOS: true\n",
+        "        CFBundleDevelopmentRegion: zh_CN\n        LSRequiresIPhoneOS: true\n",
+        1,
+    )
+if "        CFBundleLocalizations:" not in text:
+    text = text.replace(
+        "        LSRequiresIPhoneOS: true\n",
+        "        CFBundleLocalizations:\n          - zh_CN\n          - en\n        LSRequiresIPhoneOS: true\n",
         1,
     )
 for key in ("LSSupportsOpeningDocumentsInPlace", "UIFileSharingEnabled"):
@@ -92,6 +116,18 @@ if "        NSMicrophoneUsageDescription:" not in text:
     text = text.replace(
         "        NSCameraUsageDescription: 用于扫描局域网同步二维码，快速导入账号与登录态\n",
         "        NSCameraUsageDescription: 用于扫描局域网同步二维码，快速导入账号与登录态\n        NSMicrophoneUsageDescription: 用于在 AI 助手页面中进行实时语音对话\n",
+        1,
+    )
+if "        NSPhotoLibraryAddUsageDescription:" not in text:
+    text = text.replace(
+        "        NSMicrophoneUsageDescription: 用于在 AI 助手页面中进行实时语音对话\n",
+        "        NSMicrophoneUsageDescription: 用于在 AI 助手页面中进行实时语音对话\n        NSPhotoLibraryAddUsageDescription: 保存图片和媒体文件到您的系统相册\n",
+        1,
+    )
+if "        NSPhotoLibraryUsageDescription:" not in text:
+    text = text.replace(
+        "        NSPhotoLibraryAddUsageDescription: 保存图片和媒体文件到您的系统相册\n",
+        "        NSPhotoLibraryAddUsageDescription: 保存图片和媒体文件到您的系统相册\n        NSPhotoLibraryUsageDescription: 访问您的系统相册以保存或选择图片\n",
         1,
     )
 if "        NSAppTransportSecurity:" not in text:
