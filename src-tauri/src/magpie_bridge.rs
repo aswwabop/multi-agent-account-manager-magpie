@@ -959,6 +959,7 @@ fn data_url_attachment(
     data_base64: b64.to_string(),
     size: b64.len() * 3 / 4,
     local_path: None,
+    extracted_text: None,
   })
 }
 

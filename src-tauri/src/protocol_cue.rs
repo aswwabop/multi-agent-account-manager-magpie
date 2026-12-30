@@ -86,7 +86,16 @@ pub fn extract_cue_token(cookie_header: &str) -> Option<String> {
     .or_else(|| extract_cookie_value(cookie_header, "session_id"))
 }
 
-pub fn extract_cue_callback_token(callback_url: &str, expected_nonce: Option<&str>) -> Result<String, String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CueCallbackCredential {
+  SessionToken(String),
+  LoginCode(String),
+}
+
+pub fn extract_cue_callback_credential(
+  callback_url: &str,
+  expected_nonce: Option<&str>,
+) -> Result<CueCallbackCredential, String> {
   let parsed = url::Url::parse(callback_url.trim())
     .map_err(|_| "Cue 回调地址格式无效".to_string())?;
   if !matches!(parsed.scheme(), "cue" | "cuedev") {
@@ -101,33 +110,124 @@ pub fn extract_cue_callback_token(callback_url: &str, expected_nonce: Option<&st
     return Err(format!("Cue 登录未完成: {err}"));
   }
   if let Some(expected) = expected_nonce.filter(|s| !s.is_empty()) {
-    let actual = parsed
+    if let Some(actual) = parsed
       .query_pairs()
       .find(|(k, _)| k == "nonce")
       .map(|(_, v)| v.trim().to_string())
-      .unwrap_or_default();
-    if actual != expected {
-      return Err("Cue 登录回调 nonce 校验失败".to_string());
+      .filter(|s| !s.is_empty())
+    {
+      if actual != expected {
+        return Err("Cue 登录回调 nonce 校验失败".to_string());
+      }
     }
   }
-  parsed
-    .query_pairs()
-    .find(|(k, _)| k == "token" || k == "login_code")
-    .map(|(_, v)| decode_cookie_value(v.trim()))
-    .filter(|s| !s.is_empty())
-    .ok_or_else(|| "Cue 登录回调缺少 token".to_string())
+  for (k, v) in parsed.query_pairs() {
+    let val = decode_cookie_value(v.trim());
+    if val.is_empty() {
+      continue;
+    }
+    match k.as_ref() {
+      "token" | "cue_session_id" | "session_id" => {
+        return Ok(CueCallbackCredential::SessionToken(val));
+      }
+      "login_code" => {
+        return Ok(CueCallbackCredential::LoginCode(val));
+      }
+      _ => {}
+    }
+  }
+  if let Some(frag) = parsed.fragment() {
+    let frag_query = frag.split('#').next().unwrap_or(frag).trim_start_matches('?');
+    for (k, v) in url::form_urlencoded::parse(frag_query.as_bytes()) {
+      let val = decode_cookie_value(v.trim());
+      if val.is_empty() {
+        continue;
+      }
+      match k.as_ref() {
+        "token" | "cue_session_id" | "session_id" => {
+          return Ok(CueCallbackCredential::SessionToken(val));
+        }
+        "login_code" => {
+          return Ok(CueCallbackCredential::LoginCode(val));
+        }
+        _ => {}
+      }
+    }
+  }
+  Err("Cue 登录回调缺少 token".to_string())
 }
 
-pub fn extract_cue_token_from_input(raw: &str) -> Option<String> {
+#[allow(dead_code)]
+pub fn extract_cue_callback_token(callback_url: &str, expected_nonce: Option<&str>) -> Result<String, String> {
+  match extract_cue_callback_credential(callback_url, expected_nonce)? {
+    CueCallbackCredential::SessionToken(tok) | CueCallbackCredential::LoginCode(tok) => Ok(tok),
+  }
+}
+
+#[cfg_attr(not(any(desktop, mobile)), allow(dead_code))]
+pub async fn exchange_login_code_for_token(
+  proxy_url: Option<&url::Url>,
+  login_code: &str,
+) -> Result<String, String> {
+  let clean_code = login_code.trim();
+  if clean_code.is_empty() {
+    return Err("Cue 登录授权码为空".to_string());
+  }
+  let client = build_protocol_http_client(proxy_url, 20)?;
+  let data = match cue_rpc_post(
+    &client,
+    proxy_url,
+    "",
+    None,
+    "user.v1.UserAuthPublicService/ExchangeTokenByCode",
+    serde_json::json!({ "token": clean_code }),
+    false,
+  )
+  .await
+  {
+    ProtocolOutcome::Ok(v) => v,
+    ProtocolOutcome::NeedsAuth(m) | ProtocolOutcome::FallbackWebView(m) => {
+      return Err(format!("Cue 授权码换取登录态失败: {m}"));
+    }
+    ProtocolOutcome::NeedsApproval { approval, .. } => {
+      return Err(approval.summary);
+    }
+  };
+  data
+    .get("token")
+    .and_then(|v| v.as_str())
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .map(|s| s.to_string())
+    .ok_or_else(|| "Cue 授权码换取结果缺少 token".to_string())
+}
+
+pub fn extract_cue_credential_from_input(raw: &str) -> Option<CueCallbackCredential> {
   let trimmed = raw.trim();
   if trimmed.is_empty() {
     return None;
   }
   if trimmed.starts_with("cue://") || trimmed.starts_with("cuedev://") {
-    return extract_cue_callback_token(trimmed, None).ok();
+    return extract_cue_callback_credential(trimmed, None).ok();
+  }
+  if trimmed.starts_with("intent://") {
+    let normalized = format!("https://{}", trimmed.trim_start_matches("intent://"));
+    if let Ok(parsed) = url::Url::parse(&normalized) {
+      if let Some(cred) = extract_credential_from_url(&parsed) {
+        return Some(cred);
+      }
+    }
+  }
+  if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+    if let Ok(parsed) = url::Url::parse(trimmed) {
+      if let Some(cred) = extract_credential_from_url(&parsed) {
+        return Some(cred);
+      }
+    }
+    return None;
   }
   if let Some(tok) = extract_cue_token(trimmed) {
-    return Some(tok);
+    return Some(CueCallbackCredential::SessionToken(tok));
   }
   if !trimmed.starts_with('[')
     && !trimmed.starts_with('{')
@@ -138,9 +238,55 @@ pub fn extract_cue_token_from_input(raw: &str) -> Option<String> {
     && !trimmed.contains('=')
     && trimmed.len() >= 16
   {
-    return Some(trimmed.to_string());
+    return Some(CueCallbackCredential::SessionToken(trimmed.to_string()));
   }
   None
+}
+
+#[allow(dead_code)]
+pub fn extract_cue_token_from_input(raw: &str) -> Option<String> {
+  match extract_cue_credential_from_input(raw)? {
+    CueCallbackCredential::SessionToken(tok) | CueCallbackCredential::LoginCode(tok) => Some(tok),
+  }
+}
+
+fn extract_credential_from_url(parsed: &url::Url) -> Option<CueCallbackCredential> {
+  let mut login_code: Option<String> = None;
+  for (k, v) in parsed.query_pairs() {
+    let val = decode_cookie_value(v.trim());
+    if val.is_empty() {
+      continue;
+    }
+    match k.as_ref() {
+      "token" | "cue_session_id" | "session_id" => {
+        return Some(CueCallbackCredential::SessionToken(val));
+      }
+      "login_code" if login_code.is_none() => {
+        login_code = Some(val);
+      }
+      _ => {}
+    }
+  }
+  if let Some(frag) = parsed.fragment() {
+    let frag_query = frag.split('#').next().unwrap_or(frag);
+    let clean_query = frag_query.trim_start_matches('?');
+    for (k, v) in url::form_urlencoded::parse(clean_query.as_bytes()) {
+      let val = decode_cookie_value(v.trim());
+      if val.is_empty() {
+        continue;
+      }
+      match k.as_ref() {
+        "token" | "cue_session_id" | "session_id" => {
+          return Some(CueCallbackCredential::SessionToken(val));
+        }
+        "login_code" if login_code.is_none() => {
+          login_code = Some(val);
+        }
+        _ => {}
+      }
+    }
+  }
+  login_code.map(CueCallbackCredential::LoginCode)
 }
 
 pub fn build_cue_cookie_specs(token: &str) -> Vec<crate::platform::ImportedCookieSpec> {
@@ -268,10 +414,12 @@ fn cue_rpc_headers(cookie_header: &str, token: Option<&str>) -> reqwest::header:
 
 async fn cue_rpc_post(
   client: &reqwest::Client,
+  proxy_url: Option<&url::Url>,
   cookie_header: &str,
   token: Option<&str>,
   service_method: &str,
   body: Value,
+  idempotent: bool,
 ) -> ProtocolOutcome<Value> {
   let url = format!("{CUE_API_ORIGIN}/{service_method}");
   let resp = match client
@@ -282,13 +430,56 @@ async fn cue_rpc_post(
     .await
   {
     Ok(r) => r,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("Cue RPC 请求失败: {e}")),
+    Err(first_err) => {
+      let should_retry = if idempotent {
+        crate::protocol_client::is_retryable_transport_or_tls_error(&first_err)
+      } else {
+        crate::protocol_client::is_pre_send_connect_or_tls_error(&first_err)
+      };
+      if !should_retry {
+        return ProtocolOutcome::FallbackWebView(format!(
+          "Cue RPC 请求失败: {}",
+          crate::protocol_client::format_reqwest_error(&first_err)
+        ));
+      }
+      crate::protocol_client::evict_protocol_http_client(proxy_url);
+      let fresh = match crate::protocol_client::build_fresh_http1_protocol_client(proxy_url, 45) {
+        Ok(c) => c,
+        Err(_) => {
+          return ProtocolOutcome::FallbackWebView(format!(
+            "Cue RPC 请求失败: {}",
+            crate::protocol_client::format_reqwest_error(&first_err)
+          ));
+        }
+      };
+      match fresh
+        .post(&url)
+        .headers(cue_rpc_headers(cookie_header, token))
+        .json(&body)
+        .send()
+        .await
+      {
+        Ok(r) => r,
+        Err(retry_err) => {
+          return ProtocolOutcome::FallbackWebView(format!(
+            "Cue RPC 请求失败: {}",
+            crate::protocol_client::format_reqwest_error(&retry_err)
+          ));
+        }
+      }
+    }
   };
 
   let status = resp.status();
+  let code = status.as_u16();
   let text = resp.text().await.unwrap_or_default();
-  if status.as_u16() == 401 || status.as_u16() == 403 {
-    return ProtocolOutcome::NeedsAuth(format!("Cue 登录已失效 (HTTP {})", status.as_u16()));
+  if crate::protocol_client::is_proxy_or_waf_html_error(code, &text) {
+    return ProtocolOutcome::FallbackWebView(format!(
+      "代理或网络访问异常 (HTTP {code})，请检查代理节点"
+    ));
+  }
+  if code == 401 || code == 403 {
+    return ProtocolOutcome::NeedsAuth(format!("Cue 登录已失效 (HTTP {code})"));
   }
 
   let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
@@ -333,10 +524,12 @@ pub async fn check_session(
   };
   let data = match cue_rpc_post(
     &client,
+    proxy_url,
     cookie_header,
     token.as_deref(),
     "user.v1.UserService/UserInfo",
     serde_json::json!({}),
+    true,
   )
   .await
   {
@@ -377,10 +570,12 @@ pub async fn check_session(
   let trace = std::env::var("MAAM_CUE_TRACE").as_deref() == Ok("1");
   let credits_val = match cue_rpc_post(
     &client,
+    proxy_url,
     cookie_header,
     token.as_deref(),
     "user.v1.UserService/GetAvailableCredits",
     serde_json::json!({}),
+    true,
   )
   .await
   {
@@ -390,10 +585,12 @@ pub async fn check_session(
   let free_quota_val = if credits_val.is_none() {
     match cue_rpc_post(
       &client,
+      proxy_url,
       cookie_header,
       token.as_deref(),
       "user.v1.UserService/GetFreeQuota",
       serde_json::json!({}),
+      true,
     )
     .await
     {
@@ -688,6 +885,7 @@ pub async fn list_cue_agents(
   };
   let list_val = match cue_rpc_post(
     &client,
+    proxy_url,
     cookie_header,
     token.as_deref(),
     "agents.v1.AgentsService/ListAgentsV2",
@@ -697,6 +895,7 @@ pub async fn list_cue_agents(
       "channelsOffset": 0,
       "channelsLimit": 1
     }),
+    true,
   )
   .await
   {
@@ -710,10 +909,12 @@ pub async fn list_cue_agents(
   if agents.is_empty() {
     if let ProtocolOutcome::Ok(init_val) = cue_rpc_post(
       &client,
+      proxy_url,
       cookie_header,
       token.as_deref(),
       "agents.v1.AgentsService/InitManusAgent",
       serde_json::json!({}),
+      false,
     )
     .await
     {
@@ -727,6 +928,7 @@ pub async fn list_cue_agents(
 
 async fn resolve_session_uid(
   client: &reqwest::Client,
+  proxy_url: Option<&url::Url>,
   cookie_header: &str,
   token: Option<&str>,
   bound_thread_url: Option<&str>,
@@ -738,6 +940,7 @@ async fn resolve_session_uid(
 
   let list_val = match cue_rpc_post(
     client,
+    proxy_url,
     cookie_header,
     token,
     "agents.v1.AgentsService/ListAgentsV2",
@@ -747,6 +950,7 @@ async fn resolve_session_uid(
       "channelsOffset": 0,
       "channelsLimit": 1
     }),
+    true,
   )
   .await
   {
@@ -791,10 +995,12 @@ async fn resolve_session_uid(
 
   let init_val = match cue_rpc_post(
     client,
+    proxy_url,
     cookie_header,
     token,
     "agents.v1.AgentsService/InitManusAgent",
     serde_json::json!({}),
+    false,
   )
   .await
   {
@@ -1266,6 +1472,47 @@ pub async fn convert_attachments_to_media(
   media
 }
 
+fn format_ws_handshake_error(
+  err: &tokio_tungstenite::tungstenite::Error,
+) -> (Option<u16>, String) {
+  match err {
+    tokio_tungstenite::tungstenite::Error::Http(resp) => {
+      let status_code = resp.status().as_u16();
+      let reason = resp.status().canonical_reason().unwrap_or("");
+      let body_snippet = resp
+        .body()
+        .as_deref()
+        .map(|b| String::from_utf8_lossy(b).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+          if s.chars().count() > 240 {
+            format!("{}…", s.chars().take(240).collect::<String>())
+          } else {
+            s
+          }
+        });
+      let base = if reason.is_empty() {
+        format!("HTTP error: {status_code}")
+      } else {
+        format!("HTTP error: {status_code} {reason}")
+      };
+      let detail = match body_snippet {
+        Some(body) => format!("{base} ({body})"),
+        None => base,
+      };
+      let msg = if status_code == 409 {
+        format!(
+          "Cue WS 握手失败: {detail}（该 Cue 账号可能在其他设备/浏览器中存在冲突连接，或旧连接尚未释放，请稍后重试）"
+        )
+      } else {
+        format!("Cue WS 握手失败: {detail}")
+      };
+      (Some(status_code), msg)
+    }
+    _ => (None, format!("Cue WS 握手失败: {err}")),
+  }
+}
+
 async fn open_cue_socketio_ws(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
@@ -1292,34 +1539,77 @@ async fn open_cue_socketio_ws(
     q.append_pair("sessionViewUpdates", "1");
   }
 
-  let mut req = match ws_url.as_str().into_client_request() {
-    Ok(r) => r,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("Cue WS 请求构造失败: {e}")),
-  };
-  {
-    let headers = req.headers_mut();
-    if let Ok(v) = HeaderValue::from_str(cookie_header) {
-      headers.insert("Cookie", v);
+  let retry_delays_ms = [600u64, 1500];
+  let mut ws_opt = None;
+  for attempt in 0..=retry_delays_ms.len() {
+    let mut req = match ws_url.as_str().into_client_request() {
+      Ok(r) => r,
+      Err(e) => return ProtocolOutcome::FallbackWebView(format!("Cue WS 请求构造失败: {e}")),
+    };
+    {
+      let headers = req.headers_mut();
+      if let Ok(v) = HeaderValue::from_str(cookie_header) {
+        headers.insert("Cookie", v);
+      }
+      headers.insert("Origin", HeaderValue::from_static(CUE_WEB_ORIGIN));
+      headers.insert("User-Agent", HeaderValue::from_static(CUE_UA));
+      if let Ok(cid) = HeaderValue::from_str(&Uuid::new_v4().to_string()) {
+        headers.insert("x-client-id", cid);
+      }
     }
-    headers.insert("Origin", HeaderValue::from_static(CUE_WEB_ORIGIN));
-    headers.insert("User-Agent", HeaderValue::from_static(CUE_UA));
+
+    let tcp_stream = match crate::proxy_bridge::connect_proxied_tcp(proxy_url, "api.manus.im", 443).await
+    {
+      Ok(s) => s,
+      Err(e) => {
+        if attempt < retry_delays_ms.len() {
+          tokio::time::sleep(Duration::from_millis(retry_delays_ms[attempt])).await;
+          continue;
+        }
+        return ProtocolOutcome::FallbackWebView(format!("Cue WS 代理连接失败: {e}"));
+      }
+    };
+
+    match tokio::time::timeout(
+      Duration::from_secs(15),
+      tokio_tungstenite::client_async_tls(req, tcp_stream),
+    )
+    .await
+    {
+      Ok(Ok((ws_stream, _))) => {
+        ws_opt = Some(ws_stream);
+        break;
+      }
+      Ok(Err(e)) => {
+        let (status_opt, err_msg) = format_ws_handshake_error(&e);
+        let low_err = err_msg.to_ascii_lowercase();
+        let tls_or_io_retryable = status_opt.is_none()
+          && (low_err.contains("tls")
+            || low_err.contains("ssl")
+            || low_err.contains("handshake")
+            || low_err.contains("eof")
+            || low_err.contains("reset")
+            || low_err.contains("broken pipe")
+            || low_err.contains("io"));
+        let retryable = matches!(status_opt, Some(409 | 429 | 502 | 503)) || tls_or_io_retryable;
+        if retryable && attempt < retry_delays_ms.len() {
+          tokio::time::sleep(Duration::from_millis(retry_delays_ms[attempt])).await;
+          continue;
+        }
+        return ProtocolOutcome::FallbackWebView(err_msg);
+      }
+      Err(_) => {
+        if attempt < retry_delays_ms.len() {
+          tokio::time::sleep(Duration::from_millis(retry_delays_ms[attempt])).await;
+          continue;
+        }
+        return ProtocolOutcome::FallbackWebView("Cue WS 握手超时".to_string());
+      }
+    }
   }
-
-  let tcp_stream = match crate::proxy_bridge::connect_proxied_tcp(proxy_url, "api.manus.im", 443).await
-  {
-    Ok(s) => s,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("Cue WS 代理连接失败: {e}")),
-  };
-
-  let (mut ws, _) = match tokio::time::timeout(
-    Duration::from_secs(15),
-    tokio_tungstenite::client_async_tls(req, tcp_stream),
-  )
-  .await
-  {
-    Ok(Ok(pair)) => pair,
-    Ok(Err(e)) => return ProtocolOutcome::FallbackWebView(format!("Cue WS 握手失败: {e}")),
-    Err(_) => return ProtocolOutcome::FallbackWebView("Cue WS 握手超时".to_string()),
+  let mut ws = match ws_opt {
+    Some(s) => s,
+    None => return ProtocolOutcome::FallbackWebView("Cue WS 握手失败".to_string()),
   };
 
   let open_deadline = Instant::now() + Duration::from_secs(10);
@@ -1407,6 +1697,261 @@ async fn open_cue_socketio_ws(
   ProtocolOutcome::Ok(ws)
 }
 
+fn encode_cue_content_disposition(filename: &str, mime_type: &str) -> String {
+  let clean_name = filename.trim();
+  let safe_name = if clean_name.is_empty() { "file" } else { clean_name };
+  let disposition = if mime_type.to_ascii_lowercase().contains("application/pdf") {
+    "inline"
+  } else {
+    "attachment"
+  };
+  let encoded = url::form_urlencoded::byte_serialize(safe_name.as_bytes())
+    .collect::<String>()
+    .replace('+', "%20");
+  format!("{disposition}; filename*=UTF-8''{encoded}")
+}
+
+fn cue_attachment_bytes(
+  att: &crate::protocol_client::DirectUploadAttachment,
+) -> Result<Vec<u8>, String> {
+  let b64_raw = att.data_base64.trim();
+  if !b64_raw.is_empty() {
+    use base64::Engine;
+    let clean_b64 = b64_raw
+      .split_once("base64,")
+      .map(|(_, rest)| rest.trim())
+      .unwrap_or(b64_raw);
+    return base64::engine::general_purpose::STANDARD
+      .decode(clean_b64)
+      .map_err(|e| format!("解析附件 {} 失败: {e}", att.name));
+  }
+  if let Some(ref path) = att.local_path {
+    let trimmed = path.trim();
+    if !trimmed.is_empty() {
+      return std::fs::read(trimmed).map_err(|e| format!("读取附件 {} 失败: {e}", att.name));
+    }
+  }
+  Err(format!("附件 {} 内容为空", att.name))
+}
+
+fn build_cue_user_message_packet(
+  msg_id: &str,
+  session_uid: &str,
+  sent_at_ms: u64,
+  prompt: &str,
+  uploaded_attachments: &[Value],
+) -> Value {
+  let mut msg = serde_json::json!({
+    "id": msg_id,
+    "type": "user_message",
+    "sessionId": session_uid,
+    "timestamp": sent_at_ms,
+    "agentVersion": "agent",
+    "messageType": "text",
+    "content": prompt
+  });
+  if !uploaded_attachments.is_empty() {
+    msg["attachments"] = Value::Array(uploaded_attachments.to_vec());
+  }
+  serde_json::json!(["message", msg])
+}
+
+async fn upload_cue_attachments(
+  client: &reqwest::Client,
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  token: Option<&str>,
+  attachments: &[crate::protocol_client::DirectUploadAttachment],
+) -> ProtocolOutcome<Vec<Value>> {
+  let mut uploaded = Vec::with_capacity(attachments.len());
+  let put_client = match build_protocol_http_client(proxy_url, 180) {
+    Ok(c) => c,
+    Err(e) => return ProtocolOutcome::FallbackWebView(e),
+  };
+  for att in attachments {
+    let bytes = match cue_attachment_bytes(att) {
+      Ok(b) => b,
+      Err(e) => return ProtocolOutcome::FallbackWebView(e),
+    };
+    let filename = if att.name.trim().is_empty() {
+      "upload.bin"
+    } else {
+      att.name.trim()
+    };
+    let mime_type = if att.mime_type.trim().is_empty() {
+      "application/octet-stream"
+    } else {
+      att.mime_type.trim()
+    };
+    let file_size = bytes.len();
+
+    let presign_resp = match client
+      .post(format!("{CUE_API_ORIGIN}/api/chat/getPresignedUploadUrl"))
+      .headers(cue_rpc_headers(cookie_header, token))
+      .json(&serde_json::json!({
+        "filename": filename,
+        "fileType": mime_type,
+        "fileSize": file_size,
+      }))
+      .send()
+      .await
+    {
+      Ok(r) => r,
+      Err(e) => {
+        return ProtocolOutcome::FallbackWebView(format!(
+          "Cue 获取上传地址失败: {}",
+          crate::protocol_client::format_reqwest_error(&e)
+        ));
+      }
+    };
+    let presign_status = presign_resp.status().as_u16();
+    let presign_text = presign_resp.text().await.unwrap_or_default();
+    if crate::protocol_client::is_proxy_or_waf_html_error(presign_status, &presign_text) {
+      return ProtocolOutcome::FallbackWebView(format!(
+        "Cue 上传接口网络异常 (HTTP {presign_status})，请检查代理节点"
+      ));
+    }
+    if presign_status == 401 || presign_status == 403 {
+      return ProtocolOutcome::NeedsAuth(format!("Cue 登录已失效 (HTTP {presign_status})"));
+    }
+    let presign_val: Value = match serde_json::from_str(&presign_text) {
+      Ok(v) => v,
+      Err(_) => {
+        return ProtocolOutcome::FallbackWebView(format!(
+          "Cue 获取上传地址响应异常 (HTTP {presign_status})"
+        ));
+      }
+    };
+    if let Some(err_obj) = presign_val.get("error").filter(|v| !v.is_null()) {
+      return ProtocolOutcome::FallbackWebView(format!("Cue 获取上传地址被拒绝: {err_obj}"));
+    }
+    let presign_data = presign_val.get("data").unwrap_or(&presign_val);
+    let upload_url = presign_data
+      .get("uploadUrl")
+      .and_then(|v| v.as_str())
+      .map(str::trim)
+      .filter(|s| !s.is_empty());
+    let file_id = presign_data
+      .get("id")
+      .and_then(|v| v.as_str())
+      .map(str::trim)
+      .filter(|s| !s.is_empty());
+    let (Some(upload_url), Some(file_id)) = (upload_url, file_id) else {
+      return ProtocolOutcome::FallbackWebView("Cue 上传地址响应缺少 uploadUrl 或 id".to_string());
+    };
+
+    let put_req = put_client
+      .put(upload_url)
+      .header(reqwest::header::CONTENT_TYPE, mime_type)
+      .header(
+        reqwest::header::CONTENT_DISPOSITION,
+        encode_cue_content_disposition(filename, mime_type),
+      )
+      .body(bytes);
+    let put_resp = match put_req.send().await {
+      Ok(r) => r,
+      Err(e) => {
+        return ProtocolOutcome::FallbackWebView(format!(
+          "Cue 上传附件 {} 失败: {}",
+          filename,
+          crate::protocol_client::format_reqwest_error(&e)
+        ));
+      }
+    };
+    if !put_resp.status().is_success() {
+      let code = put_resp.status().as_u16();
+      return ProtocolOutcome::FallbackWebView(format!("Cue 上传附件 {filename} 返回 HTTP {code}"));
+    }
+
+    let complete_resp = match client
+      .post(format!("{CUE_API_ORIGIN}/api/chat/uploadComplete"))
+      .headers(cue_rpc_headers(cookie_header, token))
+      .json(&serde_json::json!({
+        "id": file_id,
+        "filename": filename,
+        "fileSize": file_size,
+      }))
+      .send()
+      .await
+    {
+      Ok(r) => r,
+      Err(e) => {
+        return ProtocolOutcome::FallbackWebView(format!(
+          "Cue 完成附件上传失败: {}",
+          crate::protocol_client::format_reqwest_error(&e)
+        ));
+      }
+    };
+    let complete_status = complete_resp.status().as_u16();
+    let complete_text = complete_resp.text().await.unwrap_or_default();
+    if crate::protocol_client::is_proxy_or_waf_html_error(complete_status, &complete_text) {
+      return ProtocolOutcome::FallbackWebView(format!(
+        "Cue 完成上传网络异常 (HTTP {complete_status})，请检查代理节点"
+      ));
+    }
+    if complete_status == 401 || complete_status == 403 {
+      return ProtocolOutcome::NeedsAuth(format!("Cue 登录已失效 (HTTP {complete_status})"));
+    }
+    let complete_val: Value = match serde_json::from_str(&complete_text) {
+      Ok(v) => v,
+      Err(_) => {
+        return ProtocolOutcome::FallbackWebView(format!(
+          "Cue 完成上传响应异常 (HTTP {complete_status})"
+        ));
+      }
+    };
+    if let Some(err_obj) = complete_val.get("error").filter(|v| !v.is_null()) {
+      return ProtocolOutcome::FallbackWebView(format!("Cue 完成上传被拒绝: {err_obj}"));
+    }
+    let complete_data = complete_val.get("data").unwrap_or(&complete_val);
+    let Some(file_url) = complete_data
+      .get("fileUrl")
+      .and_then(|v| v.as_str())
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+    else {
+      return ProtocolOutcome::FallbackWebView("Cue 完成上传响应缺少 fileUrl".to_string());
+    };
+    let att_type = if mime_type.to_ascii_lowercase().starts_with("image/") {
+      "image"
+    } else {
+      "file"
+    };
+    uploaded.push(build_cue_uploaded_attachment(
+      file_id,
+      att_type,
+      filename,
+      file_url,
+      mime_type,
+      file_size,
+    ));
+  }
+  ProtocolOutcome::Ok(uploaded)
+}
+
+fn build_cue_uploaded_attachment(
+  file_id: &str,
+  att_type: &str,
+  filename: &str,
+  file_url: &str,
+  mime_type: &str,
+  file_size: usize,
+) -> Value {
+  serde_json::json!({
+    "id": file_id,
+    "type": att_type,
+    "filename": filename,
+    "url": file_url,
+    "contentType": mime_type,
+    "contentLength": file_size,
+    "fileMetaData": {
+      "tag": "upload",
+      "uploadStatus": "success",
+      "uploadProgress": 100
+    }
+  })
+}
+
 pub async fn send_and_stream_reply(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
@@ -1415,11 +1960,33 @@ pub async fn send_and_stream_reply(
   bound_thread_url: Option<&str>,
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 ) -> ProtocolOutcome<ProtocolReply> {
+  send_and_stream_reply_with_attachments(
+    proxy_url,
+    cookie_header,
+    timezone,
+    prompt,
+    &[],
+    bound_thread_url,
+    progress_tx,
+  )
+  .await
+}
+
+pub async fn send_and_stream_reply_with_attachments(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  timezone: Option<&str>,
+  prompt: &str,
+  attachments: &[crate::protocol_client::DirectUploadAttachment],
+  bound_thread_url: Option<&str>,
+  progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+) -> ProtocolOutcome<ProtocolReply> {
   match send_and_stream_reply_with_meta(
     proxy_url,
     cookie_header,
     timezone,
     prompt,
+    attachments,
     bound_thread_url,
     None,
     progress_tx,
@@ -1442,11 +2009,13 @@ pub async fn send_and_stream_reply(
   }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn send_and_stream_reply_with_meta(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
   timezone: Option<&str>,
   prompt: &str,
+  attachments: &[crate::protocol_client::DirectUploadAttachment],
   bound_thread_url: Option<&str>,
   last_remote_event_id: Option<&str>,
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
@@ -1462,7 +2031,7 @@ pub async fn send_and_stream_reply_with_meta(
   };
 
   let (session_uid, thread_url) =
-    match resolve_session_uid(&client, cookie_header, token.as_deref(), bound_thread_url).await {
+    match resolve_session_uid(&client, proxy_url, cookie_header, token.as_deref(), bound_thread_url).await {
       ProtocolOutcome::Ok(pair) => pair,
       ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
       ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
@@ -1477,6 +2046,25 @@ pub async fn send_and_stream_reply_with_meta(
       token.as_deref().map_or(0, |s| s.len())
     );
   }
+
+  let uploaded_attachments = if attachments.is_empty() {
+    Vec::new()
+  } else {
+    match upload_cue_attachments(
+      &client,
+      proxy_url,
+      cookie_header,
+      token.as_deref(),
+      attachments,
+    )
+    .await
+    {
+      ProtocolOutcome::Ok(list) => list,
+      ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
+      ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
+      ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
+    }
+  };
 
   let mut ws = match open_cue_socketio_ws(
     proxy_url,
@@ -1496,18 +2084,13 @@ pub async fn send_and_stream_reply_with_meta(
 
   let msg_id = gen_cue_id22();
   let sent_at_ms = now_ms();
-  let user_msg_pkt = serde_json::json!([
-    "message",
-    {
-      "id": msg_id,
-      "type": "user_message",
-      "sessionId": session_uid,
-      "timestamp": sent_at_ms,
-      "agentVersion": "agent",
-      "messageType": "text",
-      "content": prompt
-    }
-  ]);
+  let user_msg_pkt = build_cue_user_message_packet(
+    &msg_id,
+    &session_uid,
+    sent_at_ms,
+    prompt,
+    &uploaded_attachments,
+  );
   if let Some(checkpoint) = checkpoint {
     if let Err(error) = checkpoint(true).await {
       return ProtocolOutcome::FallbackWebView(error);
@@ -1518,6 +2101,9 @@ pub async fn send_and_stream_reply_with_meta(
     .await
     .is_err()
   {
+    if let Some(cp) = checkpoint {
+      let _ = cp(false).await;
+    }
     return ProtocolOutcome::FallbackWebView("Cue user_message 发送失败".to_string());
   }
 
@@ -1549,7 +2135,8 @@ pub async fn send_and_stream_reply_with_meta(
       Ok(Some(Ok(Message::Text(t)))) => {
         last_activity = Instant::now();
         if trace {
-          eprintln!("[cue-trace] ws-in: {}", &t[..t.len().min(500)]);
+          let preview: String = t.chars().take(500).collect();
+          eprintln!("[cue-trace] ws-in: {preview}");
         }
         if t == "2" {
           let _ = ws.send(Message::Text("3".into())).await;
@@ -1750,7 +2337,7 @@ pub async fn fetch_session_messages(
   };
 
   let (session_uid, thread_url) =
-    match resolve_session_uid(&client, cookie_header, token.as_deref(), bound_thread_url).await {
+    match resolve_session_uid(&client, proxy_url, cookie_header, token.as_deref(), bound_thread_url).await {
       ProtocolOutcome::Ok(pair) => pair,
       ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
       ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
@@ -1822,7 +2409,7 @@ pub async fn run_cue_session_listener(
   };
 
   let (session_uid, thread_url) =
-    match resolve_session_uid(&client, cookie_header, token.as_deref(), bound_thread_url).await {
+    match resolve_session_uid(&client, proxy_url, cookie_header, token.as_deref(), bound_thread_url).await {
       ProtocolOutcome::Ok(pair) => pair,
       ProtocolOutcome::NeedsAuth(m) => return CueListenerOutcome::NeedsAuth(m),
       ProtocolOutcome::FallbackWebView(m) => return CueListenerOutcome::Disconnected(m),
@@ -2211,5 +2798,116 @@ mod tests {
       classify_cue_attachment_kind("https://cdn.example.com/clip.mp4", Some("video/mp4"), Some("clip.mp4")),
       "video"
     );
+  }
+
+  #[test]
+  fn extracts_cue_token_from_login_success_url_and_intent_uri() {
+    assert_eq!(
+      extract_cue_token_from_input("https://cue.im/login-success?desktopAgents=1&token=tok_1234567890abcdef"),
+      Some("tok_1234567890abcdef".to_string())
+    );
+    assert_eq!(
+      extract_cue_token_from_input("https://cue.im/login-success#cue_session_id=sess_987654321"),
+      Some("sess_987654321".to_string())
+    );
+    assert_eq!(
+      extract_cue_token_from_input("https://cue.im/login-success?desktopAgents=1&agentsScheme=cue"),
+      None
+    );
+    assert_eq!(
+      extract_cue_token_from_input("intent://login?token=tok_intent_ok&nonce=n1#Intent;scheme=cue;end"),
+      Some("tok_intent_ok".to_string())
+    );
+    assert_eq!(
+      extract_cue_callback_credential(
+        "cuedev://oauth/desktop-callback?token=tok_abc&nonce=n1",
+        Some("n1")
+      ),
+      Ok(CueCallbackCredential::SessionToken("tok_abc".to_string()))
+    );
+    assert_eq!(
+      extract_cue_callback_credential(
+        "cuedev://oauth/desktop-callback?login_code=code_123",
+        Some("n1")
+      ),
+      Ok(CueCallbackCredential::LoginCode("code_123".to_string()))
+    );
+    assert!(
+      extract_cue_callback_credential(
+        "cuedev://oauth/desktop-callback?login_code=code_123&nonce=wrong",
+        Some("n1")
+      )
+      .is_err()
+    );
+    assert_eq!(
+      extract_cue_callback_credential(
+        "cue://oauth/desktop-callback#cue_session_id=frag_tok",
+        None
+      ),
+      Ok(CueCallbackCredential::SessionToken("frag_tok".to_string()))
+    );
+  }
+
+  #[test]
+  fn formats_ws_handshake_409_error_with_body() {
+    let resp = tokio_tungstenite::tungstenite::http::Response::builder()
+      .status(409)
+      .body(Some(b"session conflict".to_vec()))
+      .unwrap();
+    let err = tokio_tungstenite::tungstenite::Error::Http(resp);
+    let (status, msg) = format_ws_handshake_error(&err);
+    assert_eq!(status, Some(409));
+    assert!(msg.contains("409 Conflict"));
+    assert!(msg.contains("session conflict"));
+  }
+
+  #[test]
+  fn builds_cue_content_disposition_and_attachment_packet() {
+    assert_eq!(
+      encode_cue_content_disposition("测试 图.png", "image/png"),
+      "attachment; filename*=UTF-8''%E6%B5%8B%E8%AF%95%20%E5%9B%BE.png"
+    );
+    assert_eq!(
+      encode_cue_content_disposition("report.pdf", "application/pdf"),
+      "inline; filename*=UTF-8''report.pdf"
+    );
+    let img_att = build_cue_uploaded_attachment(
+      "f1",
+      "image",
+      "a.png",
+      "https://cdn.manus.im/a.png",
+      "image/png",
+      42,
+    );
+    let vid_att = build_cue_uploaded_attachment(
+      "f2",
+      "file",
+      "clip.mp4",
+      "https://cdn.manus.im/clip.mp4",
+      "video/mp4",
+      1024,
+    );
+    let pkt = build_cue_user_message_packet("m1", "s1", 123, "看图", &[img_att, vid_att]);
+    assert_eq!(pkt[0], "message");
+    assert_eq!(pkt[1]["attachments"][0]["type"], "image");
+    assert_eq!(pkt[1]["attachments"][0]["url"], "https://cdn.manus.im/a.png");
+    assert_eq!(pkt[1]["attachments"][0]["fileMetaData"]["tag"], "upload");
+    assert_eq!(pkt[1]["attachments"][0]["fileMetaData"]["uploadStatus"], "success");
+    assert_eq!(pkt[1]["attachments"][0]["fileMetaData"]["uploadProgress"], 100);
+    assert_eq!(pkt[1]["attachments"][1]["type"], "file");
+    assert_eq!(pkt[1]["attachments"][1]["contentType"], "video/mp4");
+
+    let pkt_plain = build_cue_user_message_packet("m2", "s1", 124, "hi", &[]);
+    assert!(pkt_plain[1].get("attachments").is_none());
+
+    let data_url_att = crate::protocol_client::DirectUploadAttachment {
+      name: "dot.png".to_string(),
+      mime_type: "image/png".to_string(),
+      size: 3,
+      data_base64: "data:image/png;base64,YWJj".to_string(),
+      local_path: None,
+      extracted_text: None,
+    };
+    assert_eq!(cue_attachment_bytes(&data_url_att).unwrap(), b"abc");
   }
 }

@@ -27,6 +27,10 @@ impl ProviderId {
     Self("dot".to_string())
   }
 
+  pub fn gemini() -> Self {
+    Self("gemini".to_string())
+  }
+
   pub fn api() -> Self {
     Self("api".to_string())
   }
@@ -59,6 +63,10 @@ impl ProviderId {
     self.0 == "dot"
   }
 
+  pub fn is_gemini(&self) -> bool {
+    self.0 == "gemini"
+  }
+
   pub fn is_api(&self) -> bool {
     self.0 == "api"
   }
@@ -73,11 +81,31 @@ impl ProviderId {
   }
 
   pub fn is_builtin(&self) -> bool {
-    matches!(self.as_str(), "muse" | "hark" | "cue" | "xiaodou" | "dot" | "instinct" | "grok")
+    matches!(
+      self.as_str(),
+      "muse" | "hark" | "cue" | "xiaodou" | "dot" | "gemini" | "instinct" | "grok"
+    )
   }
 
   pub fn is_custom(&self) -> bool {
     self.0.starts_with("custom-") && self.0.len() > "custom-".len()
+  }
+
+  pub fn is_plugin(&self) -> bool {
+    self.0.starts_with("plugin.") && self.0.len() > "plugin.".len()
+  }
+
+  pub fn plugin_id(&self) -> Option<&str> {
+    self.0.strip_prefix("plugin.")
+  }
+
+  pub fn from_plugin_id(plugin_id: &str) -> Option<Self> {
+    let clean = plugin_id.trim().to_ascii_lowercase();
+    if is_valid_plugin_id(&clean) {
+      Some(Self(format!("plugin.{clean}")))
+    } else {
+      None
+    }
   }
 
   pub fn parse(value: &str) -> Option<Self> {
@@ -95,10 +123,92 @@ impl ProviderId {
       } else {
         None
       }
+    } else if let Some(plugin_id) = id.as_str().strip_prefix("plugin.") {
+      if is_valid_plugin_id(plugin_id) {
+        Some(id)
+      } else {
+        None
+      }
     } else {
       None
     }
   }
+}
+
+pub fn is_valid_plugin_id(plugin_id: &str) -> bool {
+  let Some((ns, slug)) = plugin_id.split_once('.') else {
+    return false;
+  };
+  if slug.contains('.') {
+    return false;
+  }
+  let ns_ok = (2..=25).contains(&ns.len())
+    && ns
+      .bytes()
+      .next()
+      .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    && ns
+      .bytes()
+      .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+  let slug_ok = (2..=33).contains(&slug.len())
+    && slug
+      .bytes()
+      .next()
+      .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    && slug
+      .bytes()
+      .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
+  ns_ok && slug_ok
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PluginBrowser {
+  Both,
+  Webview,
+  Fingerprint,
+}
+
+impl PluginBrowser {
+  pub fn allows_webview(self) -> bool {
+    self != Self::Fingerprint
+  }
+
+  pub fn allows_fingerprint(self) -> bool {
+    self != Self::Webview
+  }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginSettingOption {
+  pub value: String,
+  pub label: String,
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub disabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginSettingField {
+  pub key: String,
+  pub label: String,
+  #[serde(default = "default_plugin_setting_field_type", rename = "type")]
+  pub field_type: String,
+  #[serde(default)]
+  pub description: String,
+  #[serde(default)]
+  pub placeholder: String,
+  #[serde(default)]
+  pub default_value: Option<String>,
+  #[serde(default)]
+  pub required: bool,
+  #[serde(default)]
+  pub options: Vec<PluginSettingOption>,
+}
+
+fn default_plugin_setting_field_type() -> String {
+  "text".to_string()
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -115,16 +225,48 @@ pub struct ProviderInfo {
   pub verified_methods: Vec<String>,
   #[serde(default)]
   pub is_custom: bool,
+  #[serde(default)]
+  pub is_plugin: bool,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub plugin_mode: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub plugin_auth_type: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub plugin_browser: Option<PluginBrowser>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub login_url: Option<String>,
+  #[serde(default)]
+  pub prefers_fingerprint_browser: bool,
+  #[serde(default)]
+  pub require_fingerprint_browser: bool,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub icon_data_url: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub icon_dark_data_url: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub icon_full_bleed: Option<bool>,
+  #[serde(default)]
+  pub icon_mono_dark: bool,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub accent_color: Option<String>,
+  #[serde(default)]
+  pub pin_to_sidebar: bool,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub plugin_settings_schema: Vec<PluginSettingField>,
 }
 
 #[derive(Debug, Clone)]
 pub struct ProviderSpec {
   pub info: ProviderInfo,
   pub allowed_hosts: Vec<String>,
+  pub cookie_hosts_override: Option<Vec<String>>,
 }
 
 impl ProviderSpec {
   pub fn cookie_hosts(&self) -> Vec<String> {
+    if let Some(ref hosts) = self.cookie_hosts_override {
+      return hosts.clone();
+    }
     let mut hosts = self.allowed_hosts.clone();
     if Url::parse(&self.info.entry_url).is_ok_and(|url| url.host_str() == Some("gemini.google.com"))
       && !hosts.iter().any(|host| host == "google.com")
@@ -149,8 +291,23 @@ fn builtin_web_provider(id: &str, name: &str, entry: &str, allowed_hosts: &[&str
       callback_origins: vec![entry_url.origin().ascii_serialization()],
       verified_methods: vec!["cookie".to_string()],
       is_custom: false,
+        is_plugin: false,
+        plugin_mode: None,
+        plugin_auth_type: None,
+        plugin_browser: None,
+        login_url: None,
+        prefers_fingerprint_browser: false,
+        require_fingerprint_browser: false,
+        icon_data_url: None,
+        icon_dark_data_url: None,
+        icon_full_bleed: None,
+        icon_mono_dark: false,
+        accent_color: None,
+        pin_to_sidebar: false,
+        plugin_settings_schema: Vec::new(),
     },
     allowed_hosts: allowed_hosts.iter().map(ToString::to_string).collect(),
+    cookie_hosts_override: None,
   }
 }
 
@@ -171,24 +328,54 @@ pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
         ],
         verified_methods: vec!["email".to_string(), "phone".to_string()],
         is_custom: false,
+        is_plugin: false,
+        plugin_mode: None,
+        plugin_auth_type: None,
+        plugin_browser: None,
+        login_url: None,
+        prefers_fingerprint_browser: false,
+        require_fingerprint_browser: false,
+        icon_data_url: None,
+        icon_dark_data_url: None,
+        icon_full_bleed: None,
+        icon_mono_dark: false,
+        accent_color: None,
+        pin_to_sidebar: false,
+        plugin_settings_schema: Vec::new(),
       },
       allowed_hosts: vec![
         "muse.ai".to_string(),
         "metaaivm.com".to_string(),
+        "hatch.ai".to_string(),
         "meta.com".to_string(),
         "meta.ai".to_string(),
         "metaaiusercontent.com".to_string(),
         "ecto1usercontent.com".to_string(),
         "meta-agents-apps.workers.dev".to_string(),
+        "d2wd4rtwmj1kpu.cloudfront.net".to_string(),
+        "museai.com".to_string(),
+        "novnc.com".to_string(),
+        "livekit.cloud".to_string(),
+        "browserbase.com".to_string(),
+        "e2b.dev".to_string(),
+        "e2b.app".to_string(),
+        "daytona.io".to_string(),
+        "youtube.com".to_string(),
+        "youtube-nocookie.com".to_string(),
         "facebook.com".to_string(),
         "fbsbx.com".to_string(),
         "fbcdn.net".to_string(),
         "instagram.com".to_string(),
         "cdninstagram.com".to_string(),
         "fb.com".to_string(),
+        "oculus.com".to_string(),
+        "messenger.com".to_string(),
+        "whatsapp.com".to_string(),
+        "threads.net".to_string(),
         "appleid.apple.com".to_string(),
         "idmsa.apple.com".to_string(),
       ],
+      cookie_hosts_override: None,
     },
     builtin_web_provider("instinct", "Instinct", "https://app.instinct.com/", &["instinct.com"]),
     builtin_web_provider(
@@ -219,13 +406,36 @@ pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
           "apple".to_string(),
         ],
         is_custom: false,
+        is_plugin: false,
+        plugin_mode: None,
+        plugin_auth_type: None,
+        plugin_browser: None,
+        login_url: None,
+        prefers_fingerprint_browser: false,
+        require_fingerprint_browser: false,
+        icon_data_url: None,
+        icon_dark_data_url: None,
+        icon_full_bleed: None,
+        icon_mono_dark: false,
+        accent_color: None,
+        pin_to_sidebar: false,
+        plugin_settings_schema: Vec::new(),
       },
       allowed_hosts: vec![
         "app.hark.com".to_string(),
         "hark.com".to_string(),
+        "hark.ai".to_string(),
+        "assets.hark.com".to_string(),
+        "e2b.dev".to_string(),
+        "e2b.app".to_string(),
+        "daytona.io".to_string(),
+        "browserbase.com".to_string(),
+        "livekit.cloud".to_string(),
+        "novnc.com".to_string(),
         "appleid.apple.com".to_string(),
         "idmsa.apple.com".to_string(),
       ],
+      cookie_hosts_override: None,
     },
     ProviderSpec {
       info: ProviderInfo {
@@ -248,6 +458,20 @@ pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
           "apple".to_string(),
         ],
         is_custom: false,
+        is_plugin: false,
+        plugin_mode: None,
+        plugin_auth_type: None,
+        plugin_browser: None,
+        login_url: None,
+        prefers_fingerprint_browser: false,
+        require_fingerprint_browser: false,
+        icon_data_url: None,
+        icon_dark_data_url: None,
+        icon_full_bleed: None,
+        icon_mono_dark: false,
+        accent_color: None,
+        pin_to_sidebar: false,
+        plugin_settings_schema: Vec::new(),
       },
       allowed_hosts: vec![
         "cue.im".to_string(),
@@ -258,6 +482,7 @@ pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
         "appleid.apple.com".to_string(),
         "idmsa.apple.com".to_string(),
       ],
+      cookie_hosts_override: None,
     },
     ProviderSpec {
       info: ProviderInfo {
@@ -278,6 +503,20 @@ pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
           "cookie".to_string(),
         ],
         is_custom: false,
+        is_plugin: false,
+        plugin_mode: None,
+        plugin_auth_type: None,
+        plugin_browser: None,
+        login_url: None,
+        prefers_fingerprint_browser: false,
+        require_fingerprint_browser: false,
+        icon_data_url: None,
+        icon_dark_data_url: None,
+        icon_full_bleed: None,
+        icon_mono_dark: false,
+        accent_color: None,
+        pin_to_sidebar: false,
+        plugin_settings_schema: Vec::new(),
       },
       allowed_hosts: vec![
         "doubao.com".to_string(),
@@ -293,6 +532,7 @@ pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
         "zijieapi.com".to_string(),
         "toutiao.com".to_string(),
       ],
+      cookie_hosts_override: None,
     },
     ProviderSpec {
       info: ProviderInfo {
@@ -314,6 +554,20 @@ pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
           "cookie".to_string(),
         ],
         is_custom: false,
+        is_plugin: false,
+        plugin_mode: None,
+        plugin_auth_type: None,
+        plugin_browser: None,
+        login_url: None,
+        prefers_fingerprint_browser: false,
+        require_fingerprint_browser: false,
+        icon_data_url: None,
+        icon_dark_data_url: None,
+        icon_full_bleed: None,
+        icon_mono_dark: false,
+        accent_color: None,
+        pin_to_sidebar: false,
+        plugin_settings_schema: Vec::new(),
       },
       allowed_hosts: vec![
         "chatgpt.com".to_string(),
@@ -328,14 +582,27 @@ pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
         "appleid.apple.com".to_string(),
         "idmsa.apple.com".to_string(),
       ],
+      cookie_hosts_override: None,
     },
   ]
 }
 
 static CUSTOM_PROVIDERS_REGISTRY: OnceLock<RwLock<Vec<ProviderSpec>>> = OnceLock::new();
+static PLUGIN_PROVIDERS_REGISTRY: OnceLock<RwLock<Vec<ProviderSpec>>> = OnceLock::new();
 
 fn custom_registry() -> &'static RwLock<Vec<ProviderSpec>> {
   CUSTOM_PROVIDERS_REGISTRY.get_or_init(|| RwLock::new(Vec::new()))
+}
+
+fn plugin_registry() -> &'static RwLock<Vec<ProviderSpec>> {
+  PLUGIN_PROVIDERS_REGISTRY.get_or_init(|| RwLock::new(Vec::new()))
+}
+
+#[cfg_attr(not(all(has_local_extensions, feature = "pro-plugins")), allow(dead_code))]
+pub fn sync_plugin_providers(specs: Vec<ProviderSpec>) {
+  if let Ok(mut guard) = plugin_registry().write() {
+    *guard = specs;
+  }
 }
 
 pub fn sync_custom_providers(records: &[crate::storage::CustomProviderRecord]) {
@@ -379,8 +646,23 @@ pub fn sync_custom_providers(records: &[crate::storage::CustomProviderRecord]) {
           callback_origins: vec![origin],
           verified_methods: vec!["email".to_string(), "cookie".to_string()],
           is_custom: true,
+        is_plugin: false,
+        plugin_mode: None,
+        plugin_auth_type: None,
+        plugin_browser: None,
+        login_url: None,
+        prefers_fingerprint_browser: false,
+        require_fingerprint_browser: false,
+        icon_data_url: None,
+        icon_dark_data_url: None,
+        icon_full_bleed: None,
+        icon_mono_dark: false,
+        accent_color: None,
+        pin_to_sidebar: false,
+        plugin_settings_schema: Vec::new(),
         },
         allowed_hosts: allowed,
+      cookie_hosts_override: None,
       })
     })
     .collect::<Vec<_>>();
@@ -400,6 +682,11 @@ pub fn resolve_provider(id: &ProviderId) -> Option<ProviderSpec> {
       return guard.iter().find(|p| &p.info.id == id).cloned();
     }
   }
+  if id.is_plugin() {
+    if let Ok(guard) = plugin_registry().read() {
+      return guard.iter().find(|p| &p.info.id == id).cloned();
+    }
+  }
   None
 }
 
@@ -409,6 +696,9 @@ pub fn all_provider_infos() -> Vec<ProviderInfo> {
     .map(|p| p.info)
     .collect();
   if let Ok(guard) = custom_registry().read() {
+    list.extend(guard.iter().map(|p| p.info.clone()));
+  }
+  if let Ok(guard) = plugin_registry().read() {
     list.extend(guard.iter().map(|p| p.info.clone()));
   }
   list
