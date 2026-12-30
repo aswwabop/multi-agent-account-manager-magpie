@@ -1,9 +1,39 @@
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::Engine;
+use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{OnceLock, RwLock};
+use std::time::Duration;
 use uuid::Uuid;
+
+const RAW_SERVER_URL: &str = match option_env!("DIEHAO_SERVER_URL") {
+  Some(v) => v,
+  None => "",
+};
+
+const PRO_PUBLIC_KEY_B64: &str = match option_env!("DIEHAO_PRO_PUBLIC_KEY_B64") {
+  Some(v) => v,
+  None => "",
+};
+
+const ADAPTER_SIGN_PREFIX: &str = "DHADP1";
+
+fn server_base_url() -> Option<String> {
+  let clean = RAW_SERVER_URL.trim().trim_end_matches('/');
+  if clean.starts_with("https://") || clean.starts_with("http://") {
+    Some(clean.to_string())
+  } else {
+    None
+  }
+}
+
+pub fn has_server_configured() -> bool {
+  server_base_url().is_some()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -226,6 +256,143 @@ pub fn builtin_site_adapters() -> Vec<SiteAdapterConfig> {
       async_agent: true,
     },
     SiteAdapterConfig {
+      id: "deepseek".to_string(),
+      name: "DeepSeek".to_string(),
+      host_patterns: svec(&["chat.deepseek.com", "*.deepseek.com"]),
+      composer_selectors: svec(&[
+        "textarea#chat-input",
+        "textarea[placeholder*=\"DeepSeek\" i]",
+        "textarea[placeholder*=\"消息\"]",
+        "textarea",
+      ]),
+      send_button_selectors: svec(&[
+        "button[data-testid*=\"send\" i]",
+        "button[aria-label*=\"Send\" i]",
+        "button[aria-label*=\"发送\"]",
+        "div[role=\"button\"][aria-disabled]",
+        "button[type=\"submit\"]",
+      ]),
+      stop_button_selectors: svec(&[
+        "button[aria-label*=\"Stop\" i]",
+        "button[aria-label*=\"停止\"]",
+        "button[aria-label*=\"中止\"]",
+        "div[role=\"button\"][aria-label*=\"停止\"]",
+        "div[role=\"button\"][aria-label*=\"Stop\" i]",
+        "[class*=\"stop-icon\" i]",
+      ]),
+      message_list_selectors: svec(&["[class*=\"chat-message\" i]", "main", "[role=\"main\"]"]),
+      assistant_message_selectors: svec(&[
+        ".ds-markdown",
+        "[data-message-author-role=\"assistant\"]",
+        "[data-testid*=\"assistant\" i]",
+      ]),
+      new_chat_selectors: svec(&["button[aria-label*=\"新对话\"]", "button[aria-label*=\"New chat\" i]"]),
+      new_chat_url: Some("https://chat.deepseek.com/".to_string()),
+      thread_url_patterns: svec(&["/a/chat/s/"]),
+      transient_status_words: svec(&[
+        "深度思考",
+        "思考中",
+        "正在思考",
+        "已深度思考",
+        "联网搜索",
+        "正在搜索",
+        "Thinking",
+        "Searching",
+      ]),
+      chat_api_patterns: svec(&["/api/v0/chat/completion", "/api/v0/chat/"]),
+      prefer_enter_submit: true,
+      async_agent: false,
+    },
+    SiteAdapterConfig {
+      id: "grok".to_string(),
+      name: "Grok".to_string(),
+      host_patterns: svec(&["grok.com", "*.grok.com", "x.com", "*.x.com"]),
+      composer_selectors: svec(&[
+        "textarea",
+        "[contenteditable=\"true\"]",
+        "[role=\"textbox\"]",
+      ]),
+      send_button_selectors: svec(&[
+        "button[data-testid*=\"send\" i]",
+        "button[aria-label*=\"Send\" i]",
+        "button[aria-label*=\"Submit\" i]",
+        "button[aria-label*=\"发送\"]",
+        "button[type=\"submit\"]",
+      ]),
+      stop_button_selectors: svec(&[
+        "button[aria-label*=\"Stop\" i]",
+        "button[aria-label*=\"停止\"]",
+        "button[data-testid*=\"stop\" i]",
+        "[aria-busy=\"true\"]",
+      ]),
+      message_list_selectors: svec(&["main", "[role=\"main\"]"]),
+      assistant_message_selectors: svec(&[
+        "[data-message-author-role=\"assistant\"]",
+        "[data-testid*=\"assistant\" i]",
+        ".message-bubble",
+      ]),
+      new_chat_selectors: svec(&["button[aria-label*=\"New chat\" i]", "button[aria-label*=\"新对话\"]"]),
+      new_chat_url: None,
+      thread_url_patterns: svec(&["/c/", "/chat/", "/i/grok", "/i/chat"]),
+      transient_status_words: svec(&["Thinking", "Searching", "思考中", "正在搜索", "DeepSearch"]),
+      chat_api_patterns: svec(&[
+        "/rest/app-chat/conversations",
+        "/i/api/2/grok",
+        "/conversations/",
+      ]),
+      prefer_enter_submit: true,
+      async_agent: false,
+    },
+    SiteAdapterConfig {
+      id: "gemini".to_string(),
+      name: "Gemini".to_string(),
+      host_patterns: svec(&["gemini.google.com"]),
+      composer_selectors: svec(&[
+        "rich-textarea .ql-editor[contenteditable=\"true\"]",
+        "div.ql-editor[contenteditable=\"true\"]",
+        "div[role=\"textbox\"][contenteditable=\"true\"]",
+      ]),
+      send_button_selectors: svec(&[
+        "button.send-button",
+        "button[aria-label*=\"Send\" i]",
+        "button[aria-label*=\"发送\"]",
+        "button[mattooltip*=\"Send\" i]",
+        "button[mattooltip*=\"发送\"]",
+      ]),
+      stop_button_selectors: svec(&[
+        "button[aria-label*=\"Stop\" i]",
+        "button[aria-label*=\"停止\"]",
+        "button.stop-button",
+        ".stop-icon",
+      ]),
+      message_list_selectors: svec(&["infinite-scroller.chat-history", "chat-window", "main"]),
+      assistant_message_selectors: svec(&[
+        "model-response message-content .markdown",
+        "model-response .markdown",
+        "message-content .markdown",
+        ".response-content .markdown",
+      ]),
+      new_chat_selectors: svec(&[
+        "a[href=\"/app\"]",
+        "button[aria-label*=\"New chat\" i]",
+        "button[aria-label*=\"发起新对话\"]",
+        "button[aria-label*=\"新对话\"]",
+      ]),
+      new_chat_url: Some("https://gemini.google.com/app".to_string()),
+      thread_url_patterns: svec(&["/app/", "/agent"]),
+      transient_status_words: svec(&[
+        "正在思考",
+        "思考中",
+        "Thinking",
+        "Searching",
+        "正在搜索",
+        "显示思路",
+      ]),
+      chat_api_patterns: svec(&["StreamGenerate", "/_/BardChatUi/"]),
+      prefer_enter_submit: true,
+      async_agent: false,
+    },
+    SiteAdapterConfig {
       id: "generic".to_string(),
       name: "通用适配兜底".to_string(),
       host_patterns: svec(&["*"]),
@@ -282,6 +449,156 @@ pub fn override_file_path(app_data_dir: &Path) -> PathBuf {
   app_data_dir.join("site_adapters.json")
 }
 
+pub fn remote_cache_file_path(app_data_dir: &Path) -> PathBuf {
+  app_data_dir.join("site_adapters.remote.json")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteSiteAdaptersCache {
+  version: i64,
+  raw_payload: String,
+  signature: String,
+  #[serde(default)]
+  updated_at_ms: i64,
+}
+
+fn decode_verifying_key(key_b64: &str) -> Result<VerifyingKey, String> {
+  let clean = key_b64.trim();
+  if clean.is_empty() {
+    return Err("未配置验签公钥".to_string());
+  }
+  let bytes = URL_SAFE_NO_PAD
+    .decode(clean)
+    .or_else(|_| STANDARD.decode(clean))
+    .map_err(|_| "验签公钥编码无效".to_string())?;
+  let arr: [u8; 32] = bytes
+    .try_into()
+    .map_err(|_| "验签公钥长度无效".to_string())?;
+  VerifyingKey::from_bytes(&arr).map_err(|_| "验签公钥格式无效".to_string())
+}
+
+pub fn verify_signed_adapters_with_key(
+  version: i64,
+  raw_payload: &str,
+  sig_b64: &str,
+  key_b64: &str,
+) -> Result<Vec<SiteAdapterConfig>, String> {
+  if version <= 0 || raw_payload.trim().is_empty() || sig_b64.trim().is_empty() {
+    return Err("适配器版本或签名缺失".to_string());
+  }
+  let vk = decode_verifying_key(key_b64)?;
+  let sig_bytes = URL_SAFE_NO_PAD
+    .decode(sig_b64.trim())
+    .map_err(|_| "适配器签名编码无效".to_string())?;
+  let sig_arr: [u8; 64] = sig_bytes
+    .try_into()
+    .map_err(|_| "适配器签名长度无效".to_string())?;
+  let sig = Signature::from_bytes(&sig_arr);
+  let msg = format!("{ADAPTER_SIGN_PREFIX}.{version}.{raw_payload}");
+  vk.verify_strict(msg.as_bytes(), &sig)
+    .map_err(|_| "适配器签名校验失败".to_string())?;
+  parse_overrides_str(raw_payload)
+}
+
+fn load_remote_cached_adapters_with_key(
+  app_data_dir: &Path,
+  key_b64: &str,
+) -> Option<(i64, Vec<SiteAdapterConfig>)> {
+  let raw = fs::read_to_string(remote_cache_file_path(app_data_dir)).ok()?;
+  let cache: RemoteSiteAdaptersCache = serde_json::from_str(&raw).ok()?;
+  let adapters = verify_signed_adapters_with_key(
+    cache.version,
+    &cache.raw_payload,
+    &cache.signature,
+    key_b64,
+  )
+  .ok()?;
+  Some((cache.version, adapters))
+}
+
+fn save_remote_cache_atomic(
+  app_data_dir: &Path,
+  cache: &RemoteSiteAdaptersCache,
+) -> Result<(), String> {
+  fs::create_dir_all(app_data_dir).map_err(|e| format!("创建适配器缓存目录失败: {e}"))?;
+  let path = remote_cache_file_path(app_data_dir);
+  let tmp = app_data_dir.join(format!("site_adapters.remote.{}.tmp", Uuid::new_v4().simple()));
+  let payload =
+    serde_json::to_string_pretty(cache).map_err(|e| format!("序列化适配器缓存失败: {e}"))?;
+  {
+    let mut f = File::create(&tmp).map_err(|e| format!("创建适配器临时缓存失败: {e}"))?;
+    if let Err(e) = f.write_all(payload.as_bytes()) {
+      drop(f);
+      let _ = fs::remove_file(&tmp);
+      return Err(format!("写入适配器临时缓存失败: {e}"));
+    }
+    let _ = f.sync_all();
+  }
+  #[cfg(windows)]
+  if path.exists() {
+    let _ = fs::remove_file(&path);
+  }
+  if let Err(e) = fs::rename(&tmp, &path) {
+    let _ = fs::remove_file(&tmp);
+    return Err(format!("替换适配器缓存失败: {e}"));
+  }
+  Ok(())
+}
+
+pub async fn sync_remote_adapters(app_data_dir: PathBuf) {
+  let Some(base_url) = server_base_url() else {
+    return;
+  };
+  let key_b64 = PRO_PUBLIC_KEY_B64.trim();
+  if key_b64.is_empty() {
+    return;
+  }
+  let Ok(client) = crate::platform::new_reqwest_client_builder()
+    .timeout(Duration::from_secs(10))
+    .build()
+  else {
+    return;
+  };
+
+  let cur_ver = load_remote_cached_adapters_with_key(&app_data_dir, key_b64)
+    .map(|(v, _)| v)
+    .unwrap_or(0);
+  let mut req = client.get(format!("{base_url}/v1/adapters/latest"));
+  if cur_ver > 0 {
+    req = req.header(reqwest::header::IF_NONE_MATCH, format!("\"v{cur_ver}\""));
+  }
+  let Ok(resp) = req.send().await else {
+    return;
+  };
+  if !resp.status().is_success() {
+    return;
+  }
+  let Ok(body) = resp.text().await else {
+    return;
+  };
+  let Ok(val) = serde_json::from_str::<Value>(&body) else {
+    return;
+  };
+  let ver = val.get("version").and_then(|v| v.as_i64()).unwrap_or(0);
+  let updated_at_ms = val.get("updatedAtMs").and_then(|v| v.as_i64()).unwrap_or(0);
+  let raw_payload = val.get("rawPayload").and_then(|v| v.as_str()).unwrap_or("");
+  let signature = val.get("signature").and_then(|v| v.as_str()).unwrap_or("");
+  if ver <= 0 || ver <= cur_ver {
+    return;
+  }
+  if verify_signed_adapters_with_key(ver, raw_payload, signature, key_b64).is_err() {
+    return;
+  }
+  let cache = RemoteSiteAdaptersCache {
+    version: ver,
+    raw_payload: raw_payload.to_string(),
+    signature: signature.to_string(),
+    updated_at_ms,
+  };
+  let _ = save_remote_cache_atomic(&app_data_dir, &cache);
+}
+
 fn parse_overrides_str(raw: &str) -> Result<Vec<SiteAdapterConfig>, String> {
   let trimmed = raw.trim();
   if trimmed.is_empty() {
@@ -311,8 +628,10 @@ fn parse_overrides_str(raw: &str) -> Result<Vec<SiteAdapterConfig>, String> {
   Ok(parsed)
 }
 
-pub fn merge_adapters(overrides: Vec<SiteAdapterConfig>) -> Vec<SiteAdapterConfig> {
-  let mut result = builtin_site_adapters();
+fn merge_adapter_layers(
+  mut result: Vec<SiteAdapterConfig>,
+  overrides: Vec<SiteAdapterConfig>,
+) -> Vec<SiteAdapterConfig> {
   for ov in overrides {
     if let Some(pos) = result.iter().position(|b| b.id == ov.id) {
       result[pos] = ov;
@@ -325,15 +644,42 @@ pub fn merge_adapters(overrides: Vec<SiteAdapterConfig>) -> Vec<SiteAdapterConfi
   result
 }
 
-pub fn load_effective_adapters(app_data_dir: &Path) -> Vec<SiteAdapterConfig> {
-  let path = override_file_path(app_data_dir);
-  let Ok(raw) = fs::read_to_string(path) else {
-    return builtin_site_adapters();
-  };
-  match parse_overrides_str(&raw) {
-    Ok(overrides) => merge_adapters(overrides),
-    Err(_) => builtin_site_adapters(),
+static PLUGIN_ADAPTERS_REGISTRY: OnceLock<RwLock<Vec<SiteAdapterConfig>>> = OnceLock::new();
+
+fn plugin_adapters_registry() -> &'static RwLock<Vec<SiteAdapterConfig>> {
+  PLUGIN_ADAPTERS_REGISTRY.get_or_init(|| RwLock::new(Vec::new()))
+}
+
+#[cfg_attr(not(all(has_local_extensions, feature = "pro-plugins")), allow(dead_code))]
+pub fn sync_plugin_site_adapters(adapters: Vec<SiteAdapterConfig>) {
+  if let Ok(mut guard) = plugin_adapters_registry().write() {
+    *guard = adapters;
   }
+}
+
+fn load_effective_adapters_with_key(app_data_dir: &Path, key_b64: &str) -> Vec<SiteAdapterConfig> {
+  let mut result = builtin_site_adapters();
+  if let Ok(guard) = plugin_adapters_registry().read() {
+    if !guard.is_empty() {
+      result = merge_adapter_layers(result, guard.clone());
+    }
+  }
+  if !key_b64.trim().is_empty() {
+    if let Some((_, remote)) = load_remote_cached_adapters_with_key(app_data_dir, key_b64) {
+      result = merge_adapter_layers(result, remote);
+    }
+  }
+  let path = override_file_path(app_data_dir);
+  if let Ok(raw) = fs::read_to_string(path) {
+    if let Ok(local) = parse_overrides_str(&raw) {
+      result = merge_adapter_layers(result, local);
+    }
+  }
+  result
+}
+
+pub fn load_effective_adapters(app_data_dir: &Path) -> Vec<SiteAdapterConfig> {
+  load_effective_adapters_with_key(app_data_dir, PRO_PUBLIC_KEY_B64)
 }
 
 fn host_matches_pattern(host: &str, pattern: &str) -> bool {
@@ -425,6 +771,7 @@ pub fn reset_overrides(app_data_dir: &Path) -> Result<SiteAdaptersSnapshot, Stri
 #[cfg(desktop)]
 pub const NET_HOOK_INIT_JS: &str = r#"(() => {
   try {
+    if (window !== window.top) return;
     if (window.__maamNet && window.__maamNet.installed) return;
     const state = {
       installed: true,
@@ -482,6 +829,7 @@ pub const NET_HOOK_INIT_JS: &str = r#"(() => {
       }
       if (typeof obj.completion === 'string') return obj.completion;
       if (typeof obj.delta === 'string') return obj.delta;
+      if (typeof obj.v === 'string' && (!obj.p || !/thinking|reasoning/i.test(String(obj.p)))) return obj.v;
       if (typeof obj.text === 'string' && !obj.role) return obj.text;
       if (typeof obj.answer === 'string') return obj.answer;
       if (typeof obj.reply === 'string') return obj.reply;
@@ -616,7 +964,7 @@ pub const NET_HOOK_INIT_JS: &str = r#"(() => {
                 }).catch(() => { entry.done = true; });
                 return;
               }
-              const looksStream = ct.includes('event-stream') || ct.includes('ndjson') || ct.includes('stream');
+              const looksStream = !ct.includes('octet-stream') && (ct.includes('event-stream') || ct.includes('ndjson') || ct.includes('stream'));
               const looksChatPost = method === 'POST' && (ct.includes('json') || ct.includes('text') || looksStream);
               if (resp.ok && resp.clone && method === 'POST' && looksStream) {
                 entry.isStream = true;
@@ -721,7 +1069,7 @@ pub const NET_HOOK_INIT_JS: &str = r#"(() => {
     }
 
     const netHost = (location.hostname || '').toLowerCase();
-    const skipWsHook = netHost === 'muse.ai' || netHost.endsWith('.muse.ai');
+    const skipWsHook = ['muse.ai', 'museai.com', 'metaaivm.com', 'ecto1usercontent.com', 'metaaiusercontent.com', 'meta-agents-apps.workers.dev', 'd2wd4rtwmj1kpu.cloudfront.net', 'hatch.ai', 'meta.ai', 'meta.com', 'hark.com', 'hark.ai', 'e2b.dev', 'e2b.app', 'daytona.io', 'browserbase.com', 'livekit.cloud', 'novnc.com'].some((d) => netHost === d || netHost.endsWith('.' + d));
     if (!skipWsHook && typeof window.WebSocket === 'function') {
       const OrigWS = window.WebSocket;
       window.WebSocket = new Proxy(OrigWS, {
@@ -780,6 +1128,7 @@ mod tests {
     assert_eq!(resolve_adapter_for_host(&dir, "muse.ai").id, "muse");
     assert_eq!(resolve_adapter_for_host(&dir, "sub.muse.ai").id, "muse");
     assert_eq!(resolve_adapter_for_host(&dir, "app.hark.com").id, "hark");
+    assert_eq!(resolve_adapter_for_host(&dir, "gemini.google.com").id, "gemini");
     assert_eq!(resolve_adapter_for_host(&dir, "unknown.example.org").id, "generic");
     let _ = fs::remove_dir_all(&dir);
   }
@@ -823,6 +1172,59 @@ mod tests {
     assert_eq!(resolve_adapter_for_host(&dir, "www.example.com").id, "generic");
     assert_eq!(resolve_adapter_for_host(&dir, "muse.ai").name, "Muse · Meta");
     assert!(!get_adapters_snapshot(&dir).has_overrides);
+    let _ = fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn remote_signed_adapters_verify_and_three_layer_merge() {
+    use super::{
+      load_effective_adapters_with_key, save_remote_cache_atomic, verify_signed_adapters_with_key,
+      RemoteSiteAdaptersCache, ADAPTER_SIGN_PREFIX,
+    };
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine as _;
+    use ed25519_dalek::{Signer, SigningKey};
+
+    let sk = SigningKey::from_bytes(&[11u8; 32]);
+    let pk_b64 = URL_SAFE_NO_PAD.encode(sk.verifying_key().to_bytes());
+    let dir = temp_dir("adapters-remote");
+
+    let raw_payload = r##"[{"id":"muse","name":"Muse Remote","hostPatterns":["muse.ai"],"composerSelectors":["#remote"]},{"id":"remote_only","name":"Remote Only","hostPatterns":["remote.example"]}]"##;
+    let sig = sk.sign(format!("{ADAPTER_SIGN_PREFIX}.2.{raw_payload}").as_bytes());
+    let sig_b64 = URL_SAFE_NO_PAD.encode(sig.to_bytes());
+
+    let parsed = verify_signed_adapters_with_key(2, raw_payload, &sig_b64, &pk_b64).unwrap();
+    assert_eq!(parsed.len(), 2);
+    assert!(verify_signed_adapters_with_key(1, raw_payload, &sig_b64, &pk_b64).is_err());
+
+    save_remote_cache_atomic(
+      &dir,
+      &RemoteSiteAdaptersCache {
+        version: 2,
+        raw_payload: raw_payload.to_string(),
+        signature: sig_b64,
+        updated_at_ms: 100,
+      },
+    )
+    .unwrap();
+
+    // 仅远程生效：builtin < remote
+    let after_remote = load_effective_adapters_with_key(&dir, &pk_b64);
+    assert_eq!(
+      after_remote.iter().find(|a| a.id == "muse").unwrap().name,
+      "Muse Remote"
+    );
+    assert!(after_remote.iter().any(|a| a.id == "remote_only"));
+
+    // 本地覆盖远程：builtin < remote < local
+    let local_json = r##"[{"id":"muse","name":"Muse Local","hostPatterns":["muse.ai"]}]"##;
+    validate_and_save_overrides(&dir, local_json).unwrap();
+    let after_local = load_effective_adapters_with_key(&dir, &pk_b64);
+    assert_eq!(
+      after_local.iter().find(|a| a.id == "muse").unwrap().name,
+      "Muse Local"
+    );
+    assert!(after_local.iter().any(|a| a.id == "remote_only"));
     let _ = fs::remove_dir_all(&dir);
   }
 }
